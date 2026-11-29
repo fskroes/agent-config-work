@@ -103,11 +103,11 @@ LIVE_EDIT_ROOTS = tuple(os.path.join(HOME, d) + os.sep for d in
 BANNED_PHRASES = ("here's the kicker", "here's the thing", "plot twist", "let me break this down",
                   "the bottom line", "make no mistake")
 MAIN = ("main", "master")
-SELF_MERGE_KEYS = re.compile(r"(agent|claude)(\.(selfmerge|selfmergeexclude|selfmergemethod|verifycmd|testcmd|verify|home|cleanup|cleanuphome|comments|offload))?",
+SELF_MERGE_KEYS = re.compile(r"(agent|claude)(\.(selfmerge|selfmergeexclude|selfmergemethod|verifycmd|testcmd|verify|home|cleanup|cleanuphome|cleanupcap|comments|offload))?",
                              re.I)
 SELF_MERGE_CONFIG = ("self-merge-config: Fernando sets agent.selfMerge, verifyCmd, testCmd, selfMergeExclude, "
-                     "selfMergeMethod, verify, home, cleanup, cleanupHome, comments and offload, never an agent. They decide what merges without Fernando, "
-                     "which repos need a verify skill, which repo is the Home Repo, where cleanup issues go and which repo may hold code comments and whether heavy agent work may run on a production host. The old names claude.<key> count too. Give Fernando the git config command to run with the ! prefix.")
+                     "selfMergeMethod, verify, home, cleanup, cleanupHome, cleanupCap, comments and offload, never an agent. They decide what merges without Fernando, "
+                     "which repos need a verify skill, which repo is the Home Repo, where cleanup issues go and how many may be open, which repo may hold code comments and whether heavy agent work may run on a production host. The old names claude.<key> count too. Give Fernando the git config command to run with the ! prefix.")
 GH_VALUE_FLAGS = ("-R", "--repo", "--hostname")
 CHANGES_LOG = os.sep + os.path.join("claude", "agent-metrics", "changes.md")
 CHANGES_LOG_MSG = ("changes-log: changes.md is in the shared checkout of agent-config. A row written here is never "
