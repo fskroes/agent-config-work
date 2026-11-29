@@ -43,7 +43,7 @@ No reference, no build. If you can't write down what "wowed" means for this task
 
 The builder prompt is the same as for a local builder (unit, contract, reference, scratch rules), with these changes: the first line is `git switch -c <unit-branch> origin/<task-branch>` (the clone starts on the default branch; push the task branch first), and the last line says to commit and push `<unit-branch>`. A push of a new branch from the VM worked on 2026-11-26 (the branch showed on origin; the probe branch was deleted after). Open the PR from the lead's session with `gh`, or let the lead merge the branch into its own.
 
-Limits: the VM is Linux, so no Xcode, swift or macOS-only tools; it has no `.env`, no Keychain and no production data, and a builder that needs them runs on the production host one builder at a time in the lead's own session worktree, through `capped_run.py`. A routine has no live tail: the lead reads the log. Delete the routines you made at the end (claude.ai/code/routines); `enabled: false` keeps them from running again.
+Limits: the VM is Linux, so no Xcode, swift or macOS-only tools; it has no `.env`, no Keychain and no production data, and a repo whose pre-push hook runs a gate that fails on Linux cannot take a pushed branch from it (measured on 2026-11-29: 90 gate tests fail on the VM, both builders' work stayed on the VM, `--no-verify` is refused). A builder that needs any of these runs on the production host one builder at a time in the lead's own session worktree, through `capped_run.py`. A routine has no live tail: the lead reads the log. Delete the routines you made at the end (claude.ai/code/routines); `enabled: false` keeps them from running again.
 
 **The loop, for every task triaged large:**
 
