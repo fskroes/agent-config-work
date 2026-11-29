@@ -215,6 +215,7 @@ ours() {
   case "$t" in
     "$RENDER"/*|"$REPO"/*) return 0 ;;
     */claude/skills/*|*/codex/skills/*) [[ ! -e "$1" || -f "${t%/*/skills/*}/copilot/work-skills.txt" ]] ;;
+    */claude/skills-attic/*) [[ -f "${t%/claude/skills-attic/*}/copilot/work-skills.txt" ]] ;;
     *agent-config-work*/skills/*|*/.work-export/skills/*) [[ ! -e "$1" ]] ;;
     *) return 1 ;;
   esac
