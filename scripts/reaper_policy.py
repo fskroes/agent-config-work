@@ -29,6 +29,8 @@ GENERIC_RULES = (
          ("verify-*", "verify_*", "*-verify-*", "*-verify", "*-gate-*"), 1),
     Rule("tmp-chrome", "tmp", "chrome profile and url fetcher folders",
          ("{tmpdir}",), ("com.google.Chrome.*", ".com.google.Chrome.*"), 2, kinds=("dir", "file")),
+    Rule("agent-tmp", "tmp", "TMPDIR of T3 agent sessions on the data volume (hooks/tmp_redirect.py)",
+         ("{volumes}/Data/agent-tmp",), ("*",), 2, kinds=("dir", "file")),
     Rule("chrome-clone", "chrome", "chrome app clones, 1.4 GB each, made at every launch",
          ("{tmpdir}/../X/com.google.Chrome.code_sign_clone",), ("code_sign_clone.*",), 0.25),
     Rule("scratchpad", "scratch", "claude session scratchpads", ("{systmp}/claude-{uid}/*",),
