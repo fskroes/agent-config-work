@@ -9,6 +9,7 @@ new row that supersedes it.
   decisions.py log <file> <phase> <decision> <why> <evidence> <result>
   decisions.py check <file> [<file> ...]
   decisions.py why <term> [--repo PATH]
+  decisions.py challenges <file> [<file> ...]
   decisions.py transcript [--project-dir DIR] [--session ID]
 
 log         appends one row. Stamps ts in UTC (2026-11-28T09:02:00Z), writes the header when the file is
@@ -26,10 +27,21 @@ check       reads each log and prints one line per bad row: wrong header, wrong 
             .ts, .md, .json, .tsv, .yml, .swift, .go and the like), with an optional :LINE or :START-END,
             is a path, relative to the repo root (or absolute). URLs, #123, plain words, abbreviations
             like e.g and i.e, and library names like Next.js or Node.js are not checked.
-            CRLF line ends are read like LF.
+            CRLF line ends are read like LF. A row of phase challenge must have a decision that starts
+            with one of: verdict go, verdict shrink, verdict stop, answer accept, answer overrule (then
+            the end of the cell, or ": " and more text), and an answer row must follow a shrink or stop verdict.
 why         prints every row of .decisions/*.tsv whose cells hold the term (any case): rows in the
             working tree first, then rows that are deleted from the tree but still in git history, each
             with the file (and commit) it came from. --repo defaults to the repo of the current folder.
+challenges  counts the challenge stage of large tasks across the logs given (one log is one task). Per log
+            the last verdict row counts, and the last answer row after it. Prints one line per log, then:
+              logs N  challenged N  go N  shrink N  stop N
+              shrink: accepted N  overruled N  unanswered N
+              stop: accepted N  overruled N  unanswered N
+              changed N of N challenged (P%)
+            changed is a shrink or stop that Fernando accepted: the challenge changed the scope or
+            stopped the task. A log with no challenge row prints "no challenge". A bad challenge row
+            (see check) is printed as path:line: reason, and the exit is 1.
 transcript  prints the path of this run's Claude Code transcript:
             ~/.claude/projects/<project dir with every non-alphanumeric character as ->/<session id>.jsonl.
             The session id comes from CLAUDE_CODE_SESSION_ID, the project dir from CLAUDE_PROJECT_DIR,
@@ -40,10 +52,15 @@ Examples:
       "ops/printer.log:12, commit 3a9f1c2" "tests green"
   decisions.py check .decisions/csv-export.tsv
   decisions.py why BATCH_SIZE --repo ~/dev/shop
+  decisions.py log .decisions/csv-export.tsv challenge "verdict shrink: CSV only, no PDF" \
+      "nobody opened the PDF export in 90 days" "reviewer agent, request and outcome only" "asked Fernando"
+  decisions.py log .decisions/csv-export.tsv challenge "answer accept: CSV only" \
+      "Fernando: fine, drop the PDF" "Fernando in this session" "scope cut to CSV"
+  decisions.py challenges .decisions/*.tsv
   column -s$'\\t' -t .decisions/csv-export.tsv     render a log in a terminal
 
-Exit: 0 done (check: every row good; why: at least one row matched), 1 check found a bad row, why matched
-nothing, or transcript is missing, 2 bad usage or a file that cannot be read or written.
+Exit: 0 done (check: every row good; why: at least one row matched), 1 check or challenges found a bad row,
+why matched nothing, or transcript is missing, 2 bad usage or a file that cannot be read or written.
 """
 import argparse
 import datetime as dt
@@ -75,6 +92,9 @@ TOKEN_SPLIT = re.compile(r"[\s,;]+")
 TOKEN_TRIM = "`'\"()[]<>"
 REQUIRED = ("phase", "decision", "why", "evidence")
 LOG_DIR = ".decisions"
+CHALLENGE = "challenge"
+CHALLENGE_CELL = re.compile(r"^(verdict|answer) ([a-z]+)(?:: .*)?$")
+CHALLENGE_WORDS = {"verdict": ("go", "shrink", "stop"), "answer": ("accept", "overrule")}
 
 
 class UsageError(Exception):
@@ -177,8 +197,35 @@ def evidence_problems(evidence, repo, base):
     return problems
 
 
+def challenge_kind(decision):
+    m = CHALLENGE_CELL.match(decision)
+    if not m or m.group(2) not in CHALLENGE_WORDS[m.group(1)]:
+        return None
+    return m.group(1), m.group(2)
+
+
+def challenge_rows(rows):
+    bad, found, verdict = [], [], None
+    for n, row in rows:
+        if row["phase"] != CHALLENGE:
+            continue
+        kind = challenge_kind(row["decision"])
+        if kind is None:
+            bad.append((n, "challenge decision must start with verdict go, verdict shrink, verdict stop, "
+                           "answer accept or answer overrule"))
+            continue
+        if kind[0] == "verdict":
+            verdict = kind[1]
+        elif verdict not in ("shrink", "stop"):
+            bad.append((n, "challenge answer with no shrink or stop verdict before it"))
+            continue
+        found.append((n, kind))
+    return bad, found
+
+
 def check_lines(lines, repo, base):
     bad = []
+    good = []
     if not lines:
         return [(1, "the file is empty, it needs the header line")]
     if tuple(lines[0].split("\t")) != HEADER:
@@ -204,7 +251,9 @@ def check_lines(lines, repo, base):
                 bad.append((n, f"empty {name}"))
         for p in evidence_problems(row["evidence"], repo, base):
             bad.append((n, f"evidence: {p}"))
-    return bad
+        good.append((n, row))
+    bad += challenge_rows(good)[0]
+    return sorted(bad, key=lambda b: b[0])
 
 
 def check_file(path):
@@ -307,6 +356,59 @@ def cmd_why(term, repo_arg):
     return 1
 
 
+def challenge_of(path):
+    try:
+        with open(path, "rb") as f:
+            data = f.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise UsageError(f"cannot read {path}: {e}")
+    rows = [(n, dict(zip(HEADER, cells))) for n, _, cells in parse_rows(data) if len(cells) == len(HEADER)]
+    bad, found = challenge_rows(rows)
+    verdict, answer = None, None
+    for _, (kind, word) in found:
+        if kind == "verdict":
+            verdict, answer = word, None
+        else:
+            answer = word
+    return bad, verdict, answer
+
+
+def tally(results):
+    t = {"logs": len(results), "challenged": 0, "go": 0, "shrink": 0, "stop": 0}
+    for v in ("shrink", "stop"):
+        for a in ("accept", "overrule", None):
+            t[(v, a)] = 0
+    for verdict, answer in results:
+        if verdict is None:
+            continue
+        t["challenged"] += 1
+        t[verdict] += 1
+        if verdict != "go":
+            t[(verdict, answer)] += 1
+    t["changed"] = t[("shrink", "accept")] + t[("stop", "accept")]
+    return t
+
+
+def cmd_challenges(paths):
+    results, code = [], 0
+    for path in paths:
+        bad, verdict, answer = challenge_of(path)
+        for n, reason in bad:
+            print(f"{path}:{n}: {reason}")
+            code = 1
+        results.append((verdict, answer))
+        state = "no challenge" if verdict is None else f"verdict {verdict}" + (
+            "" if verdict == "go" else f", answer {answer or 'none yet'}")
+        print(f"{path}: {state}")
+    t = tally(results)
+    print(f"logs {t['logs']}  challenged {t['challenged']}  go {t['go']}  shrink {t['shrink']}  stop {t['stop']}")
+    for v in ("shrink", "stop"):
+        print(f"{v}: accepted {t[(v, 'accept')]}  overruled {t[(v, 'overrule')]}  unanswered {t[(v, None)]}")
+    share = f"{round(100 * t['changed'] / t['challenged'])}%" if t["challenged"] else "n/a"
+    print(f"changed {t['changed']} of {t['challenged']} challenged ({share})")
+    return code
+
+
 def cmd_transcript(project_dir, session):
     session = session or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     if not re.fullmatch(r"[A-Za-z0-9-]+", session or ""):
@@ -335,6 +437,8 @@ def parser():
     wh = sub.add_parser("why", help="print the rows whose cells hold a term, tree and git history")
     wh.add_argument("term")
     wh.add_argument("--repo")
+    ch = sub.add_parser("challenges", help="count challenge verdicts and Fernando's answers across logs")
+    ch.add_argument("files", nargs="+")
     tr = sub.add_parser("transcript", help="print this run's transcript path")
     tr.add_argument("--project-dir")
     tr.add_argument("--session")
@@ -373,6 +477,8 @@ def main(argv=None):
             return code
         if a.cmd == "why":
             return cmd_why(a.term, a.repo)
+        if a.cmd == "challenges":
+            return cmd_challenges(a.files)
         return cmd_transcript(a.project_dir, a.session)
     except UsageError as e:
         print(f"decisions: {e}", file=sys.stderr)

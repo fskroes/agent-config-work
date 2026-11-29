@@ -238,8 +238,8 @@ Given a choice between covering the scope in less time and covering it properly 
 ### Tech choice: vanilla by default
 
 - Simplest vanilla tech wins. No framework-of-the-month. No clever abstractions for hypothetical reuse. Do not recreate what already exists (see "Search before building").
-- For cross-cutting concerns (eval harness, prompt library, vision utilities, observability, SEO, schema validation, etc.) grep GitHub in parallel for top candidates. Rank by stars, recency of last commit, issue responsiveness, and real user feedback (HN, Reddit, production write-ups). Return the best option with reasoning, a second choice, and why the others were rejected, not a list.
-- If two options are equally viable, name the trade-off explicitly and ask Fernando. Confusion Protocol applies.
+- For cross-cutting concerns (eval harness, prompt library, observability, schema validation) grep GitHub in parallel for top candidates. Rank by stars, recency of last commit, issue responsiveness, and real user feedback (HN, Reddit, production write-ups). Return the best option with reasoning, a second choice, and why the others were rejected, not a list.
+- If two options are equally viable, name the trade-off and ask Fernando. Confusion Protocol applies.
 
 ### Search before building
 
@@ -247,17 +247,17 @@ Three layers, in order:
 
 1. **Tried-and-true.** Is there a standard library or pattern that does this? Use it.
 2. **New-and-popular.** Is there a newer library with real traction? Evaluate it.
-3. **First-principles.** Does the conventional approach actually apply here? If our situation is genuinely different, document WHY before writing custom code.
+3. **First-principles.** Does the conventional approach apply here? If our situation is different, document WHY before writing custom code.
 
-Most of the time Layer 1 wins. If Layer 3 produces a genuine insight contradicting conventional wisdom, log it as a note in the commit.
+Layer 1 usually wins. Put a Layer 3 insight that contradicts conventional wisdom in the commit message.
 
 ### Check for skills
 
-When a task matches a specialized domain (SEO, schema, security audit, design review, etc.), use the installed Claude Code skill through the Skill tool. Do not re-implement it.
+When a task matches the domain of a skill (SEO, security audit, design review), use the installed Claude Code skill. Do not re-implement it.
 
 ### Skillify repeated success, not just failure
 
-Repeated success gets skillified too. The second time you run the same manual flow by hand, stop and codify it: a script, a skill, or a workflow. The third time is a command.
+Repeated success gets skillified. The second time you run the same manual flow by hand, stop and codify it: a script, a skill, or a workflow. The third time is a command.
 
 
 ## Architecture: services-first, parallel-friendly
@@ -278,8 +278,9 @@ At the end of every task, report one of:
 - **DONE_WITH_CONCERNS**: Completed, but with issues Fernando should know about. List each concern with severity and a proposed follow-up.
 - **BLOCKED**: Cannot proceed. State what's blocking and what was already tried.
 - **NEEDS_CONTEXT**: Missing information required to continue. State exactly what's needed.
+- **STOPPED**: Not done, because evidence showed it is not worth doing. Name the evidence and the decision row (file and ts) that holds Fernando's answer.
 
-"Partially done" is not a status. Either the feature ships (DONE) or it doesn't (BLOCKED / NEEDS_CONTEXT).
+"Partially done" is not a status. Either the feature ships (DONE) or it doesn't (BLOCKED / NEEDS_CONTEXT / STOPPED).
 
 ## Self-rating: proud or loop
 
@@ -299,9 +300,9 @@ Reporting a completion status is not the end of the task. Before the final repor
 Once a task is done, two things happen, no exceptions. This is the default End line from "Task sizing". Commit, push, and PR are one unit: unless Fernando's own words move the stop point (earlier, like "don't push yet", or further, like "merge when green"), all three happen. The report always happens. A task that changed no file (an answer, an assessment) has nothing to commit:
 
 1. **Commit, push the branch, open the PR.** Stage the work and write a clear commit message. Then resolve the base branch exactly as "Branching" does (never a bare `origin/main`), `git fetch origin`, `git rebase "$BASE"`, and stop if the rebase fails rather than pushing a half-rebased branch. Push with `git push -u origin HEAD` the first time, and `git push --force-with-lease --force-if-includes` on later rounds, since the rebase rewrote commits you already pushed. Open the PR with `gh pr create` (title, what changed, how it was tested, the measurable outcome; `guard.py` rule `pr-body` denies a PR without them). Don't wait to be asked. Print the PR URL in the final report. A human merges it; you do not, unless Fernando says so. The Safety and Branching rules apply.
-2. **Report what to restart.** Tell Fernando exactly which service / system / program needs to be restarted for the change to take effect, with the full list of commands to run. If nothing needs restarting, say so explicitly.
+2. **Report what to restart.** Tell Fernando which service or program to restart for the change to take effect, and the exact commands. If nothing needs a restart, say so.
 
-For restart commands that need `sudo`: never run them yourself (`guard.py` rule `sudo` asks first). List them for Fernando to run, clearly marked as Fernando's to execute.
+For restart commands that need `sudo`: never run them yourself (`guard.py` rule `sudo` asks first). List them for Fernando to run, marked as Fernando's to execute.
 
 ## Background jobs and backfills
 
