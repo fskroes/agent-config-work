@@ -34,6 +34,11 @@ commit-msg stops a message with:
               held and a call inside a string literal. Exempt: a line `Temp-dir: <reason>` in the body of the
               message (the folder is removed by a caller, a reaper or the test runner). A temp folder that no
               one removes is how $TMPDIR filled with 15 GB of verify-* folders.
+  chrome-clone  the staged change adds a Chrome or Playwright chromium.launch call without
+              --disable-features=MacAppCodeSignClone, or passes more than one --disable-features flag
+              (Chromium honors only the last one). Without it, stopping Chrome on macOS leaves a
+              code_sign_clone copy of Chrome.app in $TMPDIR. Existing launch sites pass.
+              Exempt: a line `Chrome-clone: <reason>` in the body of the message.
 pre-commit stops:
   binary      a new staged file that is a compiled output, archive, app bundle or model file, or is over
               5 MB, unless Git LFS tracks it. By extension: .o .a .so .dylib .dll .exe .class .jar .war
@@ -86,12 +91,14 @@ CHECK_RULES = {
     "cross-import": ("Build everything as independent services", "agent-metrics/pyramid_metrics.py"),
     "suppression": ("Add no new code comments", "hooks/suppression.py"),
     "temp-dir": ("a check in the repo (lint, test", None),
+    "chrome-clone": ("a check in the repo (lint, test", None),
 }
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
 LLM_API_LINE = re.compile(r"^[ \t]*llm-api:[ \t]*\S.*\S", re.I | re.M)
 SUPPRESSION_LINE = re.compile(r"^[ \t]*suppression:[ \t]*\S.*\S", re.I | re.M)
 TEMP_DIR_LINE = re.compile(r"^[ \t]*temp-dir:[ \t]*\S.*\S", re.I | re.M)
+CHROME_CLONE_LINE = re.compile(r"^[ \t]*chrome-clone:[ \t]*\S.*\S", re.I | re.M)
 SCISSORS = re.compile(r"^# -+ >8 -+$", re.M)
 LFS_POINTER = b"version https://git-lfs.github.com/spec/"
 WORD = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])")
@@ -318,7 +325,7 @@ def commit_msg_problems(change, raw):
     text = clean_message(raw)
     body = text.split("\n", 1)[1] if "\n" in text else ""
     out = message_problems(text)
-    for check in (untested_problem, llm_problem, suppression_problem, temp_dir_problem):
+    for check in (untested_problem, llm_problem, suppression_problem, temp_dir_problem, chrome_clone_problem):
         problem = check(change, body)
         if problem:
             out.append(problem)
@@ -611,6 +618,119 @@ def temp_dir_problem(change, body):
     return (f"temp-dir: {path}:{n} creates a temp folder ('{text}'){more} with no cleanup in the same function or file. "
             "Use 'with TemporaryDirectory() as d' or pytest tmp_path, or remove it in finally, atexit, addCleanup, "
             "a trap or fs.rm, or end the message with 'Temp-dir: <who removes it>'.")
+
+
+PW_LAUNCH = re.compile(r"\bchromium\.launch(?:PersistentContext)?\s*\(")
+CHROME_CLI = re.compile(r"--remote-debugging-port\b")
+CHROME_HEADLESS = re.compile(r"--headless=new\b")
+CHROME_PROFILE = re.compile(r"--user-data-dir\b")
+CHROME_CLONE_FLAG = "MacAppCodeSignClone"
+DISABLE_FEATURES_RE = re.compile(r"--disable-features(?:\s*=|\s+)")
+
+
+def call_span(lines, index, start_col):
+    depth = 0
+    started = False
+    chunk = []
+    for i in range(index, min(len(lines), index + 30)):
+        line = lines[i]
+        col = start_col if i == index else 0
+        chunk.append(line[col:])
+        j = col
+        quote = None
+        while j < len(line):
+            c = line[j]
+            if quote:
+                if c == "\\":
+                    j += 1
+                elif c == quote:
+                    quote = None
+            elif c in "\"'`":
+                quote = c
+            elif c == "(":
+                depth += 1
+                started = True
+            elif c == ")":
+                depth -= 1
+                if started and depth == 0:
+                    return "\n".join(chunk)
+            j += 1
+    return "\n".join(chunk)
+
+
+def chrome_sites(lang, text):
+    lines = text.splitlines()
+    out = []
+    for n, line in enumerate(lines):
+        code = line.lstrip()
+        if code.startswith(("#", "//", "*", "/*")) and not (lang == "sh" and code.startswith("#!")):
+            continue
+        pw = PW_LAUNCH.search(line)
+        if pw and not in_string(line, pw.start()):
+            out.append((n, "pw", pw.start()))
+            continue
+        if CHROME_CLI.search(line) or (CHROME_HEADLESS.search(line) and CHROME_PROFILE.search(line)):
+            out.append((n, "cli", 0))
+    return lines, out
+
+
+def chrome_site_issue(lang, lines, index, kind, col, text):
+    if kind == "pw":
+        span = call_span(lines, index, col)
+        flags = DISABLE_FEATURES_RE.findall(span)
+        if len(flags) > 1:
+            return "passes more than one --disable-features flag"
+        if CHROME_CLONE_FLAG in span:
+            return None
+        if re.search(r"\bargs\s*:", span) and not re.search(r"\bargs\s*:\s*\[", span) and CHROME_CLONE_FLAG in text:
+            return None
+        return "launches Chromium without --disable-features=MacAppCodeSignClone"
+    scope = "\n".join(lines[py_scope(lines, index)[0]:py_scope(lines, index)[1]]) if lang == "py" else text
+    if len(DISABLE_FEATURES_RE.findall(scope)) > 1:
+        return "passes more than one --disable-features flag"
+    if CHROME_CLONE_FLAG in scope:
+        return None
+    return "launches Chrome without --disable-features=MacAppCodeSignClone"
+
+
+def new_chrome_launches(path, old, new):
+    lang = temp_language(path, new)
+    if lang not in ("py", "js", "sh"):
+        return []
+    lines, sites = chrome_sites(lang, new)
+    before = collections.Counter()
+    if old:
+        old_lines, old_sites = chrome_sites(lang, old)
+        before = collections.Counter(" ".join(old_lines[n].split()) for n, _, _ in old_sites)
+    out = []
+    for n, kind, col in sites:
+        key = " ".join(lines[n].split())
+        if before[key]:
+            before[key] -= 1
+            continue
+        why = chrome_site_issue(lang, lines, n, kind, col, new)
+        if why:
+            out.append((n + 1, why, lines[n].strip()[:60]))
+    return out
+
+
+def chrome_clone_problem(change, body):
+    if not enabled("chrome-clone") or CHROME_CLONE_LINE.search(body) or squash_pending(change.repo):
+        return None
+    found = []
+    for status, path, old_path, _ in change.files():
+        new = text_of(change.blob(path))
+        if new is None:
+            continue
+        old = (text_of(change.old_blob(old_path)) or "") if status in "MRC" else ""
+        found += [(path, n, why, text) for n, why, text in new_chrome_launches(path, old, new)]
+    if not found:
+        return None
+    path, n, why, text = found[0]
+    more = f" and {len(found) - 1} more" if len(found) > 1 else ""
+    return (f"chrome-clone: {path}:{n} {why} ('{text}'){more}. "
+            "Pass --disable-features=MacAppCodeSignClone (merge into any existing --disable-features flag), "
+            "or end the message with 'Chrome-clone: <reason>'.")
 
 
 def comment_problems(change):
