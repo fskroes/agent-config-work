@@ -87,4 +87,5 @@ for W in "$WT" ${VARIANT:+"$VWT"}; do
   grep -qxF "$W" "$REC" || printf '%s\n' "$W" >> "$REC"
 done
 [ -z "${T3CODE_THREAD_ID:-}" ] || echo "THREAD-TITLE $(basename "$CHILD_ROOT")"
+[ "$(git rev-parse --git-dir 2>/dev/null)" = "$(git rev-parse --git-common-dir 2>/dev/null)" ] || echo "NOTE: you are inside a Home worktree; ExitWorktree keep before driving child repos with git -C or cd"
 echo "CHILD ${VWT:-$WT}"

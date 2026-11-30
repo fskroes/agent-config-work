@@ -420,6 +420,24 @@ def comments_allowed(repo):
     return (load("agent_config", "hooks/agent_config.py").get("comments", repo) or "").strip().lower() == "allow"
 
 
+def vendored_paths(repo, paths):
+    wanted = [p for p in dict.fromkeys(paths) if p]
+    if not wanted:
+        return set()
+    p = subprocess.run(
+        ["git", "-C", repo, "check-attr", "--stdin", "linguist-vendored"],
+        input="\n".join(wanted) + "\n", text=True, capture_output=True,
+    )
+    if p.returncode != 0:
+        return set()
+    found = set()
+    for line in p.stdout.splitlines():
+        path, _, rest = line.rpartition(": linguist-vendored: ")
+        if path and rest.strip().lower() in ("set", "true"):
+            found.add(path)
+    return found
+
+
 def squash_pending(repo):
     path = (git(repo, "rev-parse", "--git-path", "SQUASH_MSG") or "").strip()
     return bool(path) and os.path.exists(os.path.join(repo, path))
@@ -429,9 +447,10 @@ def comment_report(repo, entries):
     if comments_allowed(repo) or squash_pending(repo):
         return []
     scan = load("comment_scan", "hooks/comment_scan.py")
+    vendored = vendored_paths(repo, [path for path, _, new in entries if new is not None and scan.language(path)])
     out = []
     for path, old, new in entries:
-        if new is None or not scan.language(path):
+        if new is None or not scan.language(path) or path in vendored:
             continue
         hits = [h for h in scan.added(new, old or "", path) if not h.allowed]
         if hits:
@@ -464,8 +483,12 @@ def suppression_problem(change, body):
     if not enabled("suppression") or SUPPRESSION_LINE.search(body) or squash_pending(change.repo):
         return None
     scan = load("comment_scan", "hooks/comment_scan.py")
+    files = list(change.files())
+    vendored = vendored_paths(change.repo, [path for _, path, _, _ in files if scan.language(path)])
     found = []
-    for status, path, old_path, _ in change.files():
+    for status, path, old_path, _ in files:
+        if path in vendored:
+            continue
         new = text_of(change.blob(path)) if scan.language(path) else None
         if new is None:
             continue

@@ -356,14 +356,50 @@ def check_session_cwd_idle(c):
     return None
 
 
+def disposable_dirs(c):
+    spec = os.path.join(c.path, ".worktree-disposable")
+    if not os.path.isfile(spec):
+        return set()
+    rc, _ = c.env.run(["git", "ls-files", "--error-unmatch", ".worktree-disposable"], cwd=c.path)
+    if rc != 0:
+        return set()
+    entries = set()
+    try:
+        with open(spec) as f:
+            for line in f:
+                raw = line.split("#", 1)[0].strip().rstrip("/")
+                if not raw or raw.startswith("/") or ".." in raw.split("/"):
+                    continue
+                entries.add(os.path.normpath(raw))
+    except OSError:
+        return set()
+    return entries
+
+
+def is_disposable_ignored(c, rel, disp):
+    if not disp:
+        return False
+    norm = os.path.normpath(rel)
+    if norm not in disp:
+        return False
+    rc, _ = c.env.run(["git", "check-ignore", "-q", "--", norm], cwd=c.path)
+    return rc == 0
+
+
 def check_no_nested_git(c):
+    disp = disposable_dirs(c)
     stack = [(c.path, 0)]
     while stack:
         cur, depth = stack.pop()
         for name, p in list_dir(cur):
             if name == ".git":
+                if depth == 0 and c.gitdir():
+                    continue
                 return "contains a git checkout (%s): kept, review by hand" % os.path.relpath(p, c.path)
             if depth < 3 and name != "node_modules":
+                rel = os.path.relpath(p, c.path)
+                if is_disposable_ignored(c, rel, disp):
+                    continue
                 try:
                     if stat.S_ISDIR(os.lstat(p).st_mode):
                         stack.append((p, depth + 1))
@@ -470,6 +506,12 @@ def remove_worktree(c):
     cd = common_dir(gd) if gd else None
     if not cd:
         raise OSError("no common dir for %s" % c.path)
+    disp = disposable_dirs(c)
+    for rel in sorted(disp):
+        if is_disposable_ignored(c, rel, disp):
+            target = os.path.join(c.path, rel)
+            if os.path.lexists(target):
+                remove_tree(target)
     rc, out = c.env.run(["git", "--git-dir", cd, "worktree", "remove", "--force", c.path])
     if rc != 0:
         raise OSError("git worktree remove failed: %s" % out.strip()[:120])

@@ -1425,6 +1425,46 @@ def pr_create_parts(rest):
     return given, bodies, files, flags
 
 
+def pr_create_base(rest):
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("--base", "-B") and i + 1 < len(rest):
+            return rest[i + 1]
+        if a.startswith("--base="):
+            return a.split("=", 1)[1]
+        if a.startswith("-B") and len(a) > 2:
+            return a[2:]
+        i += 1
+    return None
+
+
+def default_branch_of(repo):
+    ref = git(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    if ref:
+        return ref.split("/", 1)[1] if "/" in ref else ref
+    for name in ("main", "master"):
+        if git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{name}") or git(
+                repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{name}"):
+            return name
+    return None
+
+
+def check_stacked_pr(base, repo):
+    if not base or not repo:
+        return None
+    if not git(repo, "rev-parse", "--is-inside-work-tree"):
+        return None
+    mode = (agent_config.get("mode", repo, "--local", "--no-includes") or "").strip().lower()
+    if mode == "solo" or "verify" in agent_config.both("selfMerge", repo, "--local", "--no-includes"):
+        return None
+    default = default_branch_of(repo)
+    if default and base != default:
+        return decide("deny", f"stacked-pr: base branch '{base}' is not the default branch '{default}'. "
+                              "Human-merged PRs never stack on another PR's branch.")
+    return None
+
+
 def check_pr_body(rest, cwd, heredocs):
     title, bodies, files, flags = pr_create_parts(rest)
     if flags & {"--web", "-w", "--help", "-h"}:
@@ -1619,8 +1659,9 @@ def check_bash(cmd, cwd):
             if r:
                 return r
         if toks and toks[0] == "gh" and "create" in toks and gh_words(toks)[:2] == ["pr", "create"]:
+            rest_pr = toks[toks.index("create") + 1:]
             try:
-                r = check_pr_body(toks[toks.index("create") + 1:], cwd, heredocs)
+                r = check_stacked_pr(pr_create_base(rest_pr), cwd) or check_pr_body(rest_pr, cwd, heredocs)
             except Exception:
                 r = None
             if r:
@@ -2042,6 +2083,10 @@ def main(argv=None):
                     where = os.path.dirname(where)
         elif not copilot and (tool == "Workflow" or tool in OFFLOAD_AGENT_TOOLS or tool.startswith("mcp__t3-code__")):
             r = check_offload(p)
+            if not r and tool == "mcp__t3-code__pull_request_create":
+                r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
+        elif tool == "pull_request_create":
+            r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
         else:
             r = None
     except Exception:
