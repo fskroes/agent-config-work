@@ -20,10 +20,10 @@ if [ "$(agent_cfg mode)" = solo ]; then
 else
   OWNER=$(agent_cfg branchPrefix)
   [ -n "$OWNER" ] || { echo "STOP: git config agent.branchPrefix is unset, run worktree-setup.sh first"; exit 1; }
-  SID=${CLAUDE_CODE_SESSION_ID:-${COPILOT_AGENT_SESSION_ID:-}}
+  SID=${CLAUDE_CODE_SESSION_ID:-${COPILOT_AGENT_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}}
   SID=$(printf %s "$SID" | LC_ALL=C tr -c 'A-Za-z0-9_-' '_')
   SID=${SID:0:8}
-  [ -n "$SID" ] || { echo "STOP: CLAUDE_CODE_SESSION_ID and COPILOT_AGENT_SESSION_ID are unset"; exit 1; }
+  [ -n "$SID" ] || { echo "STOP: CLAUDE_CODE_SESSION_ID, COPILOT_AGENT_SESSION_ID and ANTIGRAVITY_CONVERSATION_ID are unset"; exit 1; }
   NAME="$OWNER/$SLUG-$SID"
 fi
 git switch -qc "$NAME" "$BASE" || exit 1

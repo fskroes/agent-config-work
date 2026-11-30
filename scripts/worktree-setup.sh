@@ -23,10 +23,10 @@ if [ "$(agent_cfg mode)" = solo ]; then
   echo "SOLO $SLUG"; exit 0
 fi
 
-SID=${CLAUDE_CODE_SESSION_ID:-${COPILOT_AGENT_SESSION_ID:-}}
+SID=${CLAUDE_CODE_SESSION_ID:-${COPILOT_AGENT_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}}
 SID=$(printf %s "$SID" | LC_ALL=C tr -c 'A-Za-z0-9_-' '_')
 SID=${SID:0:8}
-[ -n "$SID" ] || { echo "STOP: CLAUDE_CODE_SESSION_ID and COPILOT_AGENT_SESSION_ID are unset, every session would share one worktree"; exit 1; }
+[ -n "$SID" ] || { echo "STOP: CLAUDE_CODE_SESSION_ID, COPILOT_AGENT_SESSION_ID and ANTIGRAVITY_CONVERSATION_ID are unset, every session would share one worktree"; exit 1; }
 ROOT=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
 KEY=$(basename "$ROOT")-$(printf %s "$ROOT" | cksum | cut -d' ' -f1)
 

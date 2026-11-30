@@ -99,7 +99,9 @@ def __getattr__(name):
 
 HOME = os.path.expanduser("~")
 LIVE_EDIT_ROOTS = tuple(os.path.join(HOME, d) + os.sep for d in
-                        (".claude", ".codex", os.path.join(".copilot", "skills"), os.path.join(".copilot", "hooks")))
+                        (".claude", ".codex", os.path.join(".copilot", "skills"), os.path.join(".copilot", "hooks"),
+                         os.path.join(".gemini", "config"),
+                         os.path.join(".t3", "userdata", "providers", "antigravity")))
 BANNED_PHRASES = ("here's the kicker", "here's the thing", "plot twist", "let me break this down",
                   "the bottom line", "make no mistake")
 MAIN = ("main", "master")
@@ -431,6 +433,29 @@ NEW_COMMENT_MSG = ("new-comment: line {n} of {name} adds a {kind} ('{line}'){mor
 COPILOT_TOOLS = {"bash": "Bash", "edit": "Edit", "create": "Write", "write": "Write", "multiedit": "MultiEdit", "apply_patch": "Edit",
                  "notebookedit": "NotebookEdit"}
 COPILOT_FIELDS = (("old_str", "old_string"), ("new_str", "new_string"), ("file_text", "content"))
+ANTIGRAVITY_TOOLS = {
+    "run_command": "Bash",
+    "edit_file": "Edit",
+    "replace_file_content": "Edit",
+    "multi_replace_file_content": "MultiEdit",
+    "write_file": "Write",
+    "write_to_file": "Write",
+    "invoke_subagent": "Agent",
+    "run_workflow": "Workflow",
+}
+ANTIGRAVITY_FIELDS = (
+    ("CommandLine", "command"),
+    ("Path", "file_path"),
+    ("TargetFile", "file_path"),
+    ("Target", "old_string"),
+    ("TargetContent", "old_string"),
+    ("Replacement", "new_string"),
+    ("ReplacementContent", "new_string"),
+    ("Content", "content"),
+    ("CodeContent", "content"),
+    ("WaitMsBeforeAsync", "timeout"),
+)
+USER_REQUEST_TAG = re.compile(r"<user_request>(.*?)</user_request>", re.S)
 PATCH_HEAD = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+?)\s*$")
 
 
@@ -648,6 +673,12 @@ def prompt_text(line):
         return None
     if not isinstance(d, dict):
         return None
+    if d.get("type") == "USER_INPUT":
+        c = d.get("content")
+        if not isinstance(c, str) or not c.strip():
+            return None
+        m = USER_REQUEST_TAG.search(c)
+        return m.group(1).strip() if m else c
     if d.get("type") == "user.message":
         data = d.get("data")
         return data.get("content") if isinstance(data, dict) and not d.get("agentId") and isinstance(
@@ -675,7 +706,8 @@ def last_prompt(path):
             while end > floor:
                 start = max(floor, m.rfind(b"\n", floor, end - 1) + 1)
                 line = m[start:end]
-                if (b'"type":"user' in line or b'"type": "user' in line) and b'"tool_result"' not in line:
+                if (b'"type":"user' in line or b'"type": "user' in line
+                        or b'"type":"USER_INPUT"' in line or b'"type": "USER_INPUT"' in line) and b'"tool_result"' not in line:
                     t = prompt_text(line)
                     if t is not None:
                         return t
@@ -1674,6 +1706,13 @@ def transcript_has_triage(path, lo=0):
             head = m[start:min(stop, start + 700)]
             if head.startswith(COPILOT_TEXT_EVENTS):
                 return start, stop, copilot_line_has_triage(m[start:stop])
+            if b'"type":"PLANNER_RESPONSE"' in head or b'"type": "PLANNER_RESPONSE"' in head:
+                try:
+                    d = json.loads(m[start:stop])
+                except ValueError:
+                    return start, stop, False
+                text = d.get("content") if isinstance(d, dict) and d.get("type") == "PLANNER_RESPONSE" else None
+                return start, stop, isinstance(text, str) and is_triage(text)
             if head.startswith(b'{"type":"api-') or b'"isSidechain":true' in head or (
                     b'"role":"user"' in head and b"This session is being continued" not in head):
                 return start, stop, False
@@ -1732,6 +1771,7 @@ def check_triage(p, paths=None, copilot=False):
     if found:
         open(base + ".found", "w").close()
         return None
+    os.makedirs(os.path.dirname(base), exist_ok=True)
     for n in range(1, TRIAGE_DENIES + 1):
         try:
             os.close(os.open(f"{base}.deny-{n}", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
@@ -1895,13 +1935,79 @@ def log_decision(r, tool, cwd, agent):
         pass
 
 
+def antigravity_payload(p):
+    tc = p.get("toolCall") if isinstance(p.get("toolCall"), dict) else {}
+    raw_tool = str(tc.get("name") or "")
+    raw_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+    if raw_tool == "mcp_t3-code_tool_call":
+        inner_name = raw_args.get("name")
+        if isinstance(inner_name, str):
+            try:
+                decoded = json.loads(inner_name)
+                if isinstance(decoded, str):
+                    inner_name = decoded
+            except ValueError:
+                pass
+        inner_name = str(inner_name or "")
+        inner_args = raw_args.get("arguments")
+        if isinstance(inner_args, str):
+            try:
+                inner_args = json.loads(inner_args)
+            except ValueError:
+                inner_args = {}
+        tool = f"mcp__t3-code__{inner_name}" if inner_name else raw_tool
+        ti = dict(inner_args) if isinstance(inner_args, dict) else {}
+    else:
+        if raw_tool.startswith("mcp_t3-code_"):
+            tool = "mcp__t3-code__" + raw_tool[len("mcp_t3-code_"):]
+        else:
+            tool = ANTIGRAVITY_TOOLS.get(raw_tool.lower(), raw_tool)
+        ti = dict(raw_args)
+        for src, dst in ANTIGRAVITY_FIELDS:
+            if src in ti and dst not in ti:
+                ti[dst] = ti[src]
+        if tool == "MultiEdit" and "edits" not in ti and isinstance(ti.get("ReplacementChunks"), list):
+            ti["edits"] = [
+                {
+                    "old_string": c.get("TargetContent", ""),
+                    "new_string": c.get("ReplacementContent", ""),
+                    "replace_all": bool(c.get("AllowMultiple")),
+                }
+                for c in ti["ReplacementChunks"] if isinstance(c, dict)
+            ]
+    out = dict(p)
+    out["tool_name"] = tool
+    out["tool_input"] = ti
+    if p.get("conversationId") and not out.get("session_id"):
+        out["session_id"] = p["conversationId"]
+    if p.get("transcriptPath") and not out.get("transcript_path"):
+        out["transcript_path"] = p["transcriptPath"]
+    if not out.get("agent_id"):
+        sub = p.get("agentId") or p.get("parentConversationId") or ("subagent" if p.get("isSubagent") else None)
+        if sub:
+            out["agent_id"] = sub
+    return out
+
+
+def for_antigravity(r):
+    if not r:
+        return {"decision": "allow"}
+    out = r["hookSpecificOutput"]
+    reason = out["permissionDecisionReason"].replace("CLAUDE.md 'Branching'", "the 'Branching' section of your instructions")
+    reason = reason.replace("Use only the attribution lines Claude Code gives you.", "Add no Co-authored-by line.")
+    return {"decision": out["permissionDecision"], "reason": reason}
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     copilot = argv[:2] == ["--format", "copilot"] or argv[:1] == ["--format=copilot"]
+    antigravity = argv[:2] == ["--format", "antigravity"] or argv[:1] == ["--format=antigravity"]
     try:
         p = json.load(sys.stdin)
         if copilot:
             p = copilot_payload(p)
+        elif antigravity:
+            p = antigravity_payload(p)
         tool, ti = p.get("tool_name", ""), p.get("tool_input") or {}
         if copilot:
             tool = COPILOT_TOOLS.get(tool.lower(), tool)
@@ -1915,7 +2021,7 @@ def main(argv=None):
             path = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
             named = any(k in ti for k in ("file_path", "notebook_path", "path"))
             paths = [path] if path else ([] if named else patch_paths(ti))
-            cwd = p.get("cwd") if copilot else None
+            cwd = p.get("cwd") if (copilot or antigravity) else None
             hit = next(((q, d) for q, d in ((q, check_edit(q, cwd) or check_home_child(q, p, copilot)) for q in paths)
                         if d), None)
             r = hit and hit[1]
@@ -1928,7 +2034,7 @@ def main(argv=None):
             if not r:
                 r = check_new_doc(tool, path, p, cwd)
             if not r:
-                r = check_triage(p, [os.path.join(cwd or "", os.path.expanduser(q)) for q in paths] if copilot else None,
+                r = check_triage(p, [os.path.join(cwd or "", os.path.expanduser(q)) for q in paths] if (copilot or antigravity) else None,
                                  copilot)
             if hit:
                 where = os.path.dirname(os.path.join(cwd or "", hit[0]))
@@ -1939,9 +2045,15 @@ def main(argv=None):
         else:
             r = None
     except Exception:
+        if antigravity:
+            print(json.dumps({"decision": "allow"}))
         return 0
     if r:
-        log_decision(r, tool, where, "copilot" if copilot else "claude")
+        agent = "copilot" if copilot else ("antigravity" if antigravity else "claude")
+        log_decision(r, tool, where, agent)
+    if antigravity:
+        print(json.dumps(for_antigravity(r)))
+    elif r:
         print(json.dumps(for_copilot(r) if copilot else r))
     return 0
 

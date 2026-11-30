@@ -28,8 +28,8 @@ HOME_COMMON=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
   || stop "this repo is not a Home Repo. Fernando runs: git config agent.home true"
 HOME_COMMON=$(cd "$HOME_COMMON" && pwd -P)
 
-SID=${CLAUDE_CODE_SESSION_ID:-${COPILOT_AGENT_SESSION_ID:-}}
-[ -n "$SID" ] || stop "CLAUDE_CODE_SESSION_ID and COPILOT_AGENT_SESSION_ID are unset, the worktree cannot be recorded for a session"
+SID=${CLAUDE_CODE_SESSION_ID:-${COPILOT_AGENT_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}}
+[ -n "$SID" ] || stop "CLAUDE_CODE_SESSION_ID, COPILOT_AGENT_SESSION_ID and ANTIGRAVITY_CONVERSATION_ID are unset, the worktree cannot be recorded for a session"
 KEY=$(printf %s "$SID" | LC_ALL=C tr -c 'A-Za-z0-9_-' '_')
 
 D=$REPO_PATH

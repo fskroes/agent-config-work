@@ -15,7 +15,7 @@ if [ $# -gt 0 ]; then
     THERE_COMMON=$(git -C "$P" rev-parse --path-format=absolute --git-common-dir)
     HOME_COMMON=$(cd "$HOME_COMMON" && pwd -P)
     if [ "$HOME_COMMON" != "$(cd "$THERE_COMMON" && pwd -P)" ]; then
-      SID=${CLAUDE_CODE_SESSION_ID:-${COPILOT_AGENT_SESSION_ID:-}}
+      SID=${CLAUDE_CODE_SESSION_ID:-${COPILOT_AGENT_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}}
       KEY=$(printf %s "$SID" | LC_ALL=C tr -c 'A-Za-z0-9_-' '_')
       TOP=$(cd "$TOP" && pwd -P)
       if [ -n "$KEY" ] && [ -f "$HOME_COMMON/claude-child-worktrees/$KEY" ]; then
