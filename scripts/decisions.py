@@ -76,6 +76,7 @@ LINE_BREAKS = re.compile(r"[\t\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
 TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 SHA_RE = re.compile(r"^(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])(?:[0-9a-f]{7,12}|[0-9a-f]{40})$")
+SHA_MID_RE = re.compile(r"^(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{13,39}$")
 LINE_SUFFIX = re.compile(r"^(.+?)(?::(\d+)(?:-(\d+))?|#L(\d+)(?:-L(\d+))?)$")
 FILE_EXTENSIONS = (
     "py", "pyi", "sh", "bash", "zsh", "fish", "js", "mjs", "cjs", "ts", "mts", "tsx", "jsx", "vue", "svelte",
@@ -88,6 +89,9 @@ FILE_EXTENSIONS = (
 FILE_NAME = re.compile(r"^[\w.-]*\w\.(?:" + "|".join(FILE_EXTENSIONS) + r")$", re.IGNORECASE)
 ABBREVIATION = re.compile(r"^[A-Za-z]\.[A-Za-z]$")
 LIBRARY_NAME = re.compile(r"^[A-Z][A-Za-z0-9]*\.js$")
+RATIO = re.compile(r"^\d+/\d+$")
+SUPERSEDED_RE = re.compile(r"\bsupersed(?:ed|es|e)\s+row\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\b", re.I)
+TEMP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/")
 TOKEN_SPLIT = re.compile(r"[\s,;]+")
 TOKEN_TRIM = "`'\"()[]<>"
 REQUIRED = ("phase", "decision", "why", "evidence")
@@ -117,12 +121,52 @@ def split_lines(data):
     return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
+def outside_repo_paths(evidence, repo):
+    bad = []
+    real_repo = os.path.realpath(repo) if repo else None
+    prev = ""
+    for raw in TOKEN_SPLIT.split(evidence):
+        token = raw.strip(TOKEN_TRIM).rstrip(".:").strip(TOKEN_TRIM)
+        if not token or "://" in token or token.startswith("#"):
+            prev = token.lower()
+            continue
+        if SHA_RE.match(token) or (prev == "commit" and SHA_MID_RE.match(token)):
+            prev = token.lower()
+            continue
+        m = LINE_SUFFIX.match(token)
+        name = m.group(1) if m else token
+        prev = token.lower()
+        if ABBREVIATION.match(name) or RATIO.match(name) or not ("/" in name or (FILE_NAME.match(name) and not LIBRARY_NAME.match(name))):
+            continue
+        expanded = os.path.expanduser(name)
+        if expanded.startswith(TEMP_PREFIXES):
+            bad.append(name)
+            continue
+        if real_repo:
+            full = os.path.realpath(expanded if os.path.isabs(expanded) else os.path.join(real_repo, expanded))
+            if full != real_repo and not full.startswith(real_repo + os.sep):
+                bad.append(name)
+        elif os.path.isabs(expanded) or os.path.normpath(expanded).startswith(".."):
+            bad.append(name)
+    return bad
+
+
 def append_row(path, cells, now=utc_now):
     row = [now()] + [clean(c) for c in cells]
     missing = [name for name, value in zip(HEADER, row) if name in REQUIRED and not value]
     if missing:
         raise UsageError(f"empty {', '.join(missing)}: every row needs a phase, a decision, a why and evidence")
     folder = os.path.dirname(os.path.abspath(path))
+    probe = folder
+    while probe and not os.path.isdir(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    repo = repo_root(probe) if os.path.isdir(probe) else None
+    outside = outside_repo_paths(row[4], repo)
+    if outside:
+        raise UsageError(f"evidence path {outside[0]} is outside the repo; cite a repo-relative path")
     os.makedirs(folder, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
@@ -168,19 +212,23 @@ def line_count(path):
 
 def evidence_problems(evidence, repo, base):
     problems = []
+    prev = ""
     for raw in TOKEN_SPLIT.split(evidence):
         token = raw.strip(TOKEN_TRIM).rstrip(".:").strip(TOKEN_TRIM)
         if not token or "://" in token or token.startswith("#"):
+            prev = token.lower()
             continue
-        if SHA_RE.match(token):
+        if SHA_RE.match(token) or (prev == "commit" and SHA_MID_RE.match(token)):
             if repo is None:
                 problems.append(f"commit {token} cannot be checked: the log is not in a git repo")
             elif not is_commit(repo, token):
                 problems.append(f"commit {token} is not in the repo")
+            prev = token.lower()
             continue
         m = LINE_SUFFIX.match(token)
         name, start, end = (m.group(1), m.group(2) or m.group(4), m.group(3) or m.group(5)) if m else (token, None, None)
-        if ABBREVIATION.match(name) or not ("/" in name or (FILE_NAME.match(name) and not LIBRARY_NAME.match(name))):
+        prev = token.lower()
+        if ABBREVIATION.match(name) or RATIO.match(name) or not ("/" in name or (FILE_NAME.match(name) and not LIBRARY_NAME.match(name))):
             continue
         full = os.path.join(base, os.path.expanduser(name))
         if not os.path.exists(full):
@@ -230,6 +278,7 @@ def check_lines(lines, repo, base):
         return [(1, "the file is empty, it needs the header line")]
     if tuple(lines[0].split("\t")) != HEADER:
         bad.append((1, "wrong header, want: " + " ".join(HEADER)))
+    parsed = []
     for n, line in enumerate(lines[1:], 2):
         cells = line.split("\t")
         if tuple(cells) == HEADER:
@@ -238,7 +287,12 @@ def check_lines(lines, repo, base):
         if len(cells) != len(HEADER):
             bad.append((n, f"{len(cells)} cells, want {len(HEADER)}"))
             continue
-        row = dict(zip(HEADER, cells))
+        parsed.append((n, dict(zip(HEADER, cells))))
+    superseded_by_line = {}
+    for n, row in parsed:
+        for ts in SUPERSEDED_RE.findall(row["decision"]):
+            superseded_by_line[ts] = max(superseded_by_line.get(ts, 0), n)
+    for n, row in parsed:
         if not TS_RE.match(row["ts"]):
             bad.append((n, f"bad ts {row['ts']!r}, want UTC like 2026-11-28T09:02:00Z"))
         else:
@@ -249,8 +303,9 @@ def check_lines(lines, repo, base):
         for name in REQUIRED:
             if not row[name].strip():
                 bad.append((n, f"empty {name}"))
-        for p in evidence_problems(row["evidence"], repo, base):
-            bad.append((n, f"evidence: {p}"))
+        if superseded_by_line.get(row["ts"], 0) <= n:
+            for p in evidence_problems(row["evidence"], repo, base):
+                bad.append((n, f"evidence: {p}"))
         good.append((n, row))
     bad += challenge_rows(good)[0]
     return sorted(bad, key=lambda b: b[0])
