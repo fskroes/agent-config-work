@@ -8,7 +8,7 @@ new row that supersedes it.
 
   decisions.py log <file> <phase> <decision> <why> <evidence> <result>
   decisions.py check <file> [<file> ...]
-  decisions.py why <term> [--repo PATH]
+  decisions.py why <term> [<term> ...] [--repo PATH] [--all]
   decisions.py challenges <file> [<file> ...]
   decisions.py transcript [--project-dir DIR] [--session ID]
 
@@ -22,17 +22,22 @@ log         appends one row. Stamps ts in UTC (2026-11-28T09:02:00Z), writes the
 check       reads each log and prints one line per bad row: wrong header, wrong cell count, bad ts,
             empty phase, decision, why or evidence, a commit SHA in evidence that is not a commit of
             the repo that holds the log, a path or path:line in evidence that does not exist there.
-            Evidence tokens: a hex word of 7 to 12 or of 40 characters with a digit and a letter is a SHA; a
-            word with a / or a file name that ends in a common source, doc or data extension (.py, .sh,
-            .ts, .md, .json, .tsv, .yml, .swift, .go and the like), with an optional :LINE or :START-END,
-            is a path, relative to the repo root (or absolute). URLs, #123, plain words, abbreviations
-            like e.g and i.e, and library names like Next.js or Node.js are not checked.
+            Evidence tokens: a hex word of 7 to 12 or of 40 characters with a digit and a letter is a SHA
+            (unless preceded by thread, session, agent, run, worktree or id); a word with a / or a file name
+            that ends in a common source, doc or data extension (.py, .sh, .ts, .md, .json, .tsv, .yml,
+            .swift, .go and the like), with an optional :LINE or :START-END, is a path, relative to the repo
+            root (or absolute). A repo-relative path that was deleted or renamed after logging still passes
+            when git history holds it. URLs, #123, plain words, abbreviations like e.g and i.e, library names
+            like Next.js or Node.js, IANA timezones, rate units (tok/s, latency/run), single-letter slash pairs
+            (e/g), common slash prose (before/after), and quoted multi-word test names are not checked.
             CRLF line ends are read like LF. A row of phase challenge must have a decision that starts
             with one of: verdict go, verdict shrink, verdict stop, answer accept, answer overrule (then
             the end of the cell, or ": " and more text), and an answer row must follow a shrink or stop verdict.
-why         prints every row of .decisions/*.tsv whose cells hold the term (any case): rows in the
-            working tree first, then rows that are deleted from the tree but still in git history, each
-            with the file (and commit) it came from. --repo defaults to the repo of the current folder.
+why         prints the top 10 matching rows of .decisions/*.tsv (pass --all for every row) whose cells hold
+            the terms (any case, plus decimal/percent equivalents like 0.005 and 0.5%): rows matching more
+            terms first, active tree rows before superseded or deleted git history, newest ts first, with
+            superseding rows attached. When no row matches directly in a git repo, falls back to files where
+            git grep finds the term and prints rows citing those files. --repo defaults to the current folder.
 challenges  counts the challenge stage of large tasks across the logs given (one log is one task). Per log
             the last verdict row counts, and the last answer row after it. Prints one line per log, then:
               logs N  challenged N  go N  shrink N  stop N
@@ -69,6 +74,10 @@ import os
 import re
 import subprocess
 import sys
+try:
+    from zoneinfo import available_timezones
+except ImportError:
+    available_timezones = None
 
 HEADER = ("ts", "phase", "decision", "why", "evidence", "result")
 FORMULA_START = ("=", "+", "-", "@")
@@ -77,6 +86,7 @@ TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 SHA_RE = re.compile(r"^(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])(?:[0-9a-f]{7,12}|[0-9a-f]{40})$")
 SHA_MID_RE = re.compile(r"^(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{13,39}$")
+NON_COMMIT_PREV = frozenset({"thread", "session", "agent", "run", "worktree", "id"})
 LINE_SUFFIX = re.compile(r"^(.+?)(?::(\d+)(?:-(\d+))?|#L(\d+)(?:-L(\d+))?)$")
 FILE_EXTENSIONS = (
     "py", "pyi", "sh", "bash", "zsh", "fish", "js", "mjs", "cjs", "ts", "mts", "tsx", "jsx", "vue", "svelte",
@@ -90,7 +100,22 @@ FILE_NAME = re.compile(r"^[\w.-]*\w\.(?:" + "|".join(FILE_EXTENSIONS) + r")$", r
 ABBREVIATION = re.compile(r"^[A-Za-z]\.[A-Za-z]$")
 LIBRARY_NAME = re.compile(r"^[A-Z][A-Za-z0-9]*\.js$")
 RATIO = re.compile(r"^\d+/\d+$")
-SUPERSEDED_RE = re.compile(r"\bsupersed(?:ed|es|e)\s+row\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\b", re.I)
+SINGLE_LETTER_PAIR = re.compile(r"^[A-Za-z]/[A-Za-z]$")
+SLASH_UNIT = re.compile(
+    r"^(?:tok|tokens|ms|s|sec|b|kb|mb|gb|kib|mib|l|ml|eur|usd|km|m|px|req|ops|op|calls|rows|items|frames|"
+    r"latency|time|cost|rate|bytes|chars|words|lines|pages|hits|queries|runs|err|errors)/"
+    r"(?:s|ms|min|h|hr|day|wk|mo|yr|km|m|l|op|ops|req|run|runs|call|calls|row|rows|sec|px|pt|kb|mb|gb|tok)$",
+    re.IGNORECASE,
+)
+SLASH_PROSE = frozenset({
+    "before/after", "pass/fail", "true/false", "yes/no", "on/off", "read/write", "input/output",
+    "start/end", "min/max", "open/closed", "and/or", "either/or", "up/down", "left/right",
+    "light/dark", "high/low", "old/new", "in/out",
+})
+QUOTED_PHRASE = re.compile(r"(?<!\w)'[^'\t]*\s[^'\t]*'(?!\w)")
+SUPERSEDED_TS_RE = re.compile(r"\bsupersed(?:ed|es|e)\b[^:]*?\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\b", re.I)
+SUPERSEDED_TIME_RE = re.compile(r"\bsupersed(?:ed|es|e)\b[^:]*?(?<![T\d:-])(\d{2}:\d{2}(?::\d{2})?)Z?(?!:\d|\d)", re.I)
+SUPERSEDED_PHASE_RE = re.compile(r"\bsupersed(?:ed|es|e)\s+(?:paths|rows)\s+of\s+(?:the\s+)?([A-Za-z0-9_-]+)\s+rows\b", re.I)
 TEMP_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/")
 TOKEN_SPLIT = re.compile(r"[\s,;]+")
 TOKEN_TRIM = "`'\"()[]<>"
@@ -99,6 +124,29 @@ LOG_DIR = ".decisions"
 CHALLENGE = "challenge"
 CHALLENGE_CELL = re.compile(r"^(verdict|answer) ([a-z]+)(?:: .*)?$")
 CHALLENGE_WORDS = {"verdict": ("go", "shrink", "stop"), "answer": ("accept", "overrule")}
+_TIMEZONES = None
+
+
+def timezones():
+    global _TIMEZONES
+    if _TIMEZONES is None:
+        try:
+            _TIMEZONES = frozenset(available_timezones()) if available_timezones else frozenset()
+        except Exception:
+            _TIMEZONES = frozenset()
+    return _TIMEZONES
+
+
+def is_non_path_slash(name):
+    return (
+        "/" in name
+        and (
+            name in timezones()
+            or name.lower() in SLASH_PROSE
+            or bool(SINGLE_LETTER_PAIR.match(name))
+            or bool(SLASH_UNIT.match(name))
+        )
+    )
 
 
 class UsageError(Exception):
@@ -125,7 +173,8 @@ def outside_repo_paths(evidence, repo):
     bad = []
     real_repo = os.path.realpath(repo) if repo else None
     prev = ""
-    for raw in TOKEN_SPLIT.split(evidence):
+    cleaned = QUOTED_PHRASE.sub(" ", evidence)
+    for raw in TOKEN_SPLIT.split(cleaned):
         token = raw.strip(TOKEN_TRIM).rstrip(".:").strip(TOKEN_TRIM)
         if not token or "://" in token or token.startswith("#"):
             prev = token.lower()
@@ -136,7 +185,7 @@ def outside_repo_paths(evidence, repo):
         m = LINE_SUFFIX.match(token)
         name = m.group(1) if m else token
         prev = token.lower()
-        if ABBREVIATION.match(name) or RATIO.match(name) or not ("/" in name or (FILE_NAME.match(name) and not LIBRARY_NAME.match(name))):
+        if ABBREVIATION.match(name) or RATIO.match(name) or is_non_path_slash(name) or not ("/" in name or (FILE_NAME.match(name) and not LIBRARY_NAME.match(name))):
             continue
         expanded = os.path.expanduser(name)
         if expanded.startswith(TEMP_PREFIXES):
@@ -204,35 +253,75 @@ def is_commit(repo, sha):
     return git(repo, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
 
 
-def line_count(path):
-    with open(path, "rb") as f:
-        data = f.read()
+def line_count_bytes(data):
     return data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
 
 
-def evidence_problems(evidence, repo, base):
+def line_count(path):
+    with open(path, "rb") as f:
+        return line_count_bytes(f.read())
+
+
+def historical_commit_for(repo, name, cache):
+    key = (repo, name)
+    if key in cache:
+        return cache[key]
+    r = git(repo, "log", "-n", "1", "--diff-filter=AMCR", "--format=%H", "--", name)
+    sha = r.stdout.strip() if r.returncode == 0 else ""
+    cache[key] = sha or None
+    return cache[key]
+
+
+def historical_line_count(repo, sha, name):
+    kind = git(repo, "cat-file", "-t", f"{sha}:{name}")
+    if kind.returncode != 0 or kind.stdout.strip() != "blob":
+        return None
+    r = subprocess.run(["git", "-C", repo, "show", f"{sha}:{name}"], capture_output=True)
+    if r.returncode != 0:
+        return None
+    return line_count_bytes(r.stdout)
+
+
+def evidence_problems(evidence, repo, base, hist_cache=None):
     problems = []
     prev = ""
-    for raw in TOKEN_SPLIT.split(evidence):
+    cache = hist_cache if hist_cache is not None else {}
+    cleaned = QUOTED_PHRASE.sub(" ", evidence)
+    for raw in TOKEN_SPLIT.split(cleaned):
         token = raw.strip(TOKEN_TRIM).rstrip(".:").strip(TOKEN_TRIM)
         if not token or "://" in token or token.startswith("#"):
             prev = token.lower()
             continue
         if SHA_RE.match(token) or (prev == "commit" and SHA_MID_RE.match(token)):
-            if repo is None:
-                problems.append(f"commit {token} cannot be checked: the log is not in a git repo")
-            elif not is_commit(repo, token):
-                problems.append(f"commit {token} is not in the repo")
+            if prev not in NON_COMMIT_PREV:
+                if repo is None:
+                    problems.append(f"commit {token} cannot be checked: the log is not in a git repo")
+                elif not is_commit(repo, token):
+                    problems.append(f"commit {token} is not in the repo")
             prev = token.lower()
             continue
         m = LINE_SUFFIX.match(token)
         name, start, end = (m.group(1), m.group(2) or m.group(4), m.group(3) or m.group(5)) if m else (token, None, None)
         prev = token.lower()
-        if ABBREVIATION.match(name) or RATIO.match(name) or not ("/" in name or (FILE_NAME.match(name) and not LIBRARY_NAME.match(name))):
+        if ABBREVIATION.match(name) or RATIO.match(name) or is_non_path_slash(name) or not ("/" in name or (FILE_NAME.match(name) and not LIBRARY_NAME.match(name))):
             continue
-        full = os.path.join(base, os.path.expanduser(name))
+        expanded = os.path.expanduser(name)
+        full = os.path.join(base, expanded)
         if not os.path.exists(full):
-            problems.append(f"path {name} does not exist")
+            sha = None
+            if repo is not None and not os.path.isabs(expanded) and not os.path.normpath(expanded).startswith(".."):
+                sha = historical_commit_for(repo, name.rstrip("/"), cache)
+            if not sha:
+                problems.append(f"path {name} does not exist")
+                continue
+            if start is not None:
+                n = historical_line_count(repo, sha, name)
+                if n is None:
+                    problems.append(f"{token}: {name} is a folder, it has no lines")
+                    continue
+                last = int(end or start)
+                if int(start) < 1 or last < int(start) or last > n:
+                    problems.append(f"{token}: {name} has {n} lines")
             continue
         if start is not None:
             if os.path.isdir(full):
@@ -271,6 +360,34 @@ def challenge_rows(rows):
     return bad, found
 
 
+def superseded_map(parsed):
+    superseded = {}
+    for m, row in parsed:
+        dec = row["decision"]
+        ts_hits = set(SUPERSEDED_TS_RE.findall(dec))
+        time_hits = set(SUPERSEDED_TIME_RE.findall(dec))
+        phase_hits = {p.lower() for p in SUPERSEDED_PHASE_RE.findall(dec)}
+        if not (ts_hits or time_hits or phase_hits):
+            continue
+        m_date = row["ts"][:10]
+        for n, prev in parsed:
+            if n >= m:
+                break
+            matched = False
+            if prev["ts"] in ts_hits:
+                matched = True
+            elif time_hits and prev["ts"][:10] == m_date and len(prev["ts"]) >= 19:
+                hms = prev["ts"][11:19]
+                hm = prev["ts"][11:16]
+                if hms in time_hits or hm in time_hits:
+                    matched = True
+            elif phase_hits and prev["phase"].lower() in phase_hits:
+                matched = True
+            if matched:
+                superseded.setdefault(n, []).append(m)
+    return superseded
+
+
 def check_lines(lines, repo, base):
     bad = []
     good = []
@@ -288,10 +405,8 @@ def check_lines(lines, repo, base):
             bad.append((n, f"{len(cells)} cells, want {len(HEADER)}"))
             continue
         parsed.append((n, dict(zip(HEADER, cells))))
-    superseded_by_line = {}
-    for n, row in parsed:
-        for ts in SUPERSEDED_RE.findall(row["decision"]):
-            superseded_by_line[ts] = max(superseded_by_line.get(ts, 0), n)
+    superseded = superseded_map(parsed)
+    hist_cache = {}
     for n, row in parsed:
         if not TS_RE.match(row["ts"]):
             bad.append((n, f"bad ts {row['ts']!r}, want UTC like 2026-11-28T09:02:00Z"))
@@ -303,8 +418,8 @@ def check_lines(lines, repo, base):
         for name in REQUIRED:
             if not row[name].strip():
                 bad.append((n, f"empty {name}"))
-        if superseded_by_line.get(row["ts"], 0) <= n:
-            for p in evidence_problems(row["evidence"], repo, base):
+        if n not in superseded:
+            for p in evidence_problems(row["evidence"], repo, base, hist_cache):
                 bad.append((n, f"evidence: {p}"))
         good.append((n, row))
     bad += challenge_rows(good)[0]
@@ -333,9 +448,144 @@ def parse_rows(data):
     return out
 
 
+WHY_LIMIT = 10
+DATE_LIKE_RE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{2}:\d{2}")
+NUMERIC_RE = re.compile(r"^\d+(?:\.\d+)?$")
+PERCENT_RE = re.compile(r"^\d+(?:\.\d+)?%$")
+UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+HEX_ID_RE = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,}\b", re.IGNORECASE)
+SIBILANT_ES_RE = re.compile(r"(?:ch|sh|x|s|z)es$")
+BRACKET_NOISE = re.compile(r"[\[\](),]+")
+GENERIC_PARTS = frozenset({
+    "true", "false", "none", "null", "self", "this", "that", "from", "with", "into",
+    "over", "under", "test", "tests", "data", "file", "line", "name", "type", "value",
+    "size", "list", "dict", "code", "path", "default", "config", "check", "count",
+})
+
+
+def term_variants(term):
+    t = term.strip()
+    out = [t.casefold()]
+    if re.fullmatch(r"0\.\d+", t):
+        val = float(t)
+        if 0 < val < 1:
+            out.append(f"{val * 100:g}%".casefold())
+    elif re.fullmatch(r"\d+(?:\.\d+)?%", t):
+        val = float(t[:-1])
+        if 0 < val < 100:
+            out.append(f"{val / 100:g}".casefold())
+    stripped = " ".join(BRACKET_NOISE.sub(" ", t).split()).casefold()
+    if len(stripped) >= 3 and stripped not in out:
+        out.append(stripped)
+    return out
+
+
+def expanded_variants(term):
+    out = list(term_variants(term))
+    t = term.strip()
+    if NUMERIC_RE.match(t) or PERCENT_RE.match(t):
+        return out
+    camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", t)
+    parts = [p.casefold() for p in re.split(r"[^A-Za-z0-9]+", camel) if p]
+    candidates = []
+    for p in parts:
+        if len(p) >= 4 and p not in GENERIC_PARTS:
+            candidates.append(p)
+        stem = None
+        if SIBILANT_ES_RE.search(p):
+            stem = p[:-2]
+        elif p.endswith("s") and not p.endswith("ss"):
+            stem = p[:-1]
+        if stem and len(stem) >= 4 and stem not in GENERIC_PARTS:
+            candidates.append(stem)
+    for c in candidates:
+        if c not in out:
+            out.append(c)
+    return out
+
+
+def strip_ids(text):
+    return HEX_ID_RE.sub(" ", UUID_RE.sub(" ", text))
+
+
+def variant_in_cells(variant, cells):
+    target = cells if DATE_LIKE_RE.search(variant) else cells[1:]
+    if NUMERIC_RE.match(variant):
+        pat = re.compile(rf"(?<![A-Za-z0-9._]){re.escape(variant)}(?![0-9.])")
+        return any(pat.search(strip_ids(c)) for c in target)
+    if PERCENT_RE.match(variant):
+        pat = re.compile(rf"(?<![0-9.]){re.escape(variant)}")
+        return any(pat.search(c) for c in target)
+    return any(variant in c.casefold() for c in target)
+
+
 def matches(cells, term):
-    t = term.casefold()
-    return any(t in c.casefold() for c in cells)
+    return any(variant_in_cells(v, cells) for v in term_variants(term))
+
+
+def match_score(cells, variant_groups):
+    return sum(1 for vs in variant_groups if any(variant_in_cells(v, cells) for v in vs))
+
+
+def code_files_for(repo, terms):
+    files = []
+    seen = set()
+    for term in terms:
+        t = term.strip()
+        if len(t) < 3 or t.isdigit():
+            continue
+        r = git(repo, "grep", "-l", "-F", "--", t, "--", f":!{LOG_DIR}")
+        if r.returncode != 0:
+            continue
+        found = [line.strip() for line in r.stdout.splitlines() if line.strip()]
+        if 1 <= len(found) <= 5:
+            for path in found:
+                if path not in seen:
+                    seen.add(path)
+                    files.append(path)
+    return files
+
+
+def is_path_term(term):
+    t = term.strip()
+    return ("/" in t and not is_non_path_slash(t) and not RATIO.match(t)) or (
+        bool(FILE_NAME.match(t)) and not bool(LIBRARY_NAME.match(t))
+    )
+
+
+def tree_superseded_index(tree):
+    by_file = {}
+    row_by_loc = {}
+    for where, _, cells in tree:
+        if ":" not in where or len(cells) != len(HEADER):
+            continue
+        fpath, ln_s = where.rsplit(":", 1)
+        if not ln_s.isdigit():
+            continue
+        ln = int(ln_s)
+        by_file.setdefault(fpath, []).append((ln, dict(zip(HEADER, cells))))
+        row_by_loc[(fpath, ln)] = (where, cells)
+    sup_by_file = {fpath: superseded_map(rows) for fpath, rows in by_file.items()}
+    return sup_by_file, row_by_loc
+
+
+def attach_superseding(hits, sup_by_file, row_by_loc):
+    seen = {w.split(" (via ", 1)[0] for w, _ in hits}
+    out = []
+    for where, cells in hits:
+        out.append((where, cells))
+        loc = where.split(" (via ", 1)[0]
+        if ":" not in loc:
+            continue
+        fpath, ln_s = loc.rsplit(":", 1)
+        if not ln_s.isdigit():
+            continue
+        for sup_ln in sup_by_file.get(fpath, {}).get(int(ln_s), ()):
+            sup_where, sup_cells = row_by_loc[(fpath, sup_ln)]
+            if sup_where not in seen:
+                seen.add(sup_where)
+                out.append((sup_where, sup_cells))
+    return out
 
 
 def tree_rows(repo):
@@ -384,8 +634,38 @@ def show(where, cells):
         print(f"  {name:<9} {value}")
 
 
-def cmd_why(term, repo_arg):
-    if not term.strip():
+def rank_rows(entries, sup_by_file):
+    def is_sup(where):
+        loc = where.split(" (via ", 1)[0]
+        if ":" not in loc:
+            return 0
+        fpath, ln_s = loc.rsplit(":", 1)
+        return 1 if (ln_s.isdigit() and int(ln_s) in sup_by_file.get(fpath, {})) else 0
+
+    ordered = sorted(entries, key=lambda e: (e[3][0] if e[3] else ""), reverse=True)
+    ordered.sort(key=lambda e: (-e[0], -e[1], e[2], is_sup(e[4])))
+    return [(e[4], e[3]) for e in ordered]
+
+
+def collect_matches(tagged, p_groups, f_groups):
+    all_hit, any_hit = [], []
+    for is_hist, w, c in tagged:
+        ps = match_score(c, p_groups)
+        if not ps:
+            continue
+        fs = match_score(c, f_groups) if f_groups else 0
+        entry = (ps, fs, is_hist, c, w)
+        if ps == len(p_groups):
+            all_hit.append(entry)
+        any_hit.append(entry)
+    return all_hit, any_hit
+
+
+def cmd_why(terms, repo_arg, show_all=False):
+    if isinstance(terms, str):
+        terms = [terms]
+    terms = [t.strip() for t in terms if t.strip()]
+    if not terms:
         raise UsageError("why needs a non-empty term")
     start = os.path.abspath(os.path.expanduser(repo_arg or os.getcwd()))
     if not os.path.isdir(start):
@@ -396,18 +676,70 @@ def cmd_why(term, repo_arg):
     tree = tree_rows(repo)
     present = {line for _, line, _ in tree}
     history = history_rows(repo, present) if in_git else []
-    hits = [(w, c) for w, _, c in tree + history if matches(c, term)]
+    sup_by_file, row_by_loc = tree_superseded_index(tree)
+    tagged = [(0, w, c) for w, _, c in tree] + [(1, w, c) for w, _, c in history]
+    primary = [t for t in terms if not is_path_term(t)]
+    files = [t for t in terms if is_path_term(t)]
+    if not primary:
+        primary, files = files, []
+    p_groups = [term_variants(t) for t in primary]
+    f_groups = [term_variants(t) for t in files]
+    hits = []
+    all_primary, any_primary = collect_matches(tagged, p_groups, f_groups)
+    if all_primary:
+        hits = rank_rows(all_primary, sup_by_file)
+    else:
+        exp_groups = [expanded_variants(t) for t in primary]
+        all_exp, any_exp = collect_matches(tagged, exp_groups, f_groups)
+        if all_exp:
+            hits = rank_rows(all_exp, sup_by_file)
+        elif any_primary:
+            hits = rank_rows(any_primary, sup_by_file)
+        elif any_exp:
+            hits = rank_rows(any_exp, sup_by_file)
+        elif f_groups:
+            file_entries = []
+            for is_hist, w, c in tagged:
+                fs = match_score(c, f_groups)
+                if fs:
+                    file_entries.append((fs, 0, is_hist, c, w))
+            if file_entries:
+                hits = rank_rows(file_entries, sup_by_file)
+    if not hits and in_git and tagged:
+        anchor_files = code_files_for(repo, primary)
+        if anchor_files:
+            seen_where = set()
+            anchor_entries = []
+            for fpath in anchor_files:
+                low_path = fpath.casefold()
+                for is_hist, w, c in tagged:
+                    if w in seen_where:
+                        continue
+                    if any(low_path in cell.casefold() for cell in c):
+                        seen_where.add(w)
+                        anchor_entries.append((1, 0, is_hist, c, f"{w} (via {fpath})"))
+            if anchor_entries:
+                hits = rank_rows(anchor_entries, sup_by_file)
+    if hits:
+        hits = attach_superseding(hits, sup_by_file, row_by_loc)
+    omitted = 0
+    if not show_all and len(hits) > WHY_LIMIT:
+        omitted = len(hits) - WHY_LIMIT
+        hits = hits[:WHY_LIMIT]
     for i, (where, cells) in enumerate(hits):
         if i:
             print()
         show(where, cells)
+    if omitted:
+        print(f"\n... and {omitted} more matching rows (pass --all or add a term to narrow)")
     if hits:
         return 0
+    label = terms[0] if len(terms) == 1 else " ".join(terms)
     where = f"{repo}/{LOG_DIR}/*.tsv"
     scope = f"{len(tree)} rows in the tree, {len(history)} deleted rows in git history" if in_git else \
         f"{len(tree)} rows in the tree, no git history (not a git repo)"
-    print(f"decisions: no row matches {term!r} in {where} ({scope}). No logged reason; try a shorter term, "
-          f"then `git log -S {term!r}` and the why skill.", file=sys.stderr)
+    print(f"decisions: no row matches {label!r} in {where} ({scope}). No logged reason; try a shorter term, "
+          f"then `git log -S {label!r}` and the why skill.", file=sys.stderr)
     return 1
 
 
@@ -489,9 +821,10 @@ def parser():
         lg.add_argument(name)
     ck = sub.add_parser("check", help="exit 1 with a reason per bad row")
     ck.add_argument("files", nargs="+")
-    wh = sub.add_parser("why", help="print the rows whose cells hold a term, tree and git history")
-    wh.add_argument("term")
+    wh = sub.add_parser("why", help="print the rows whose cells hold any term, tree and git history")
+    wh.add_argument("terms", nargs="+")
     wh.add_argument("--repo")
+    wh.add_argument("--all", action="store_true", help="print every matching row without the default cap")
     ch = sub.add_parser("challenges", help="count challenge verdicts and Fernando's answers across logs")
     ch.add_argument("files", nargs="+")
     tr = sub.add_parser("transcript", help="print this run's transcript path")
@@ -531,7 +864,7 @@ def main(argv=None):
                     code = 1
             return code
         if a.cmd == "why":
-            return cmd_why(a.term, a.repo)
+            return cmd_why(a.terms, a.repo, show_all=a.all)
         if a.cmd == "challenges":
             return cmd_challenges(a.files)
         return cmd_transcript(a.project_dir, a.session)
