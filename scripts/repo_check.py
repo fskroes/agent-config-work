@@ -766,8 +766,31 @@ def comment_problems(change):
     return comment_report(change.repo, entries)
 
 
+def work_export_problems(change):
+    leaks = os.path.join(change.repo, "tests", "work_export_leaks.py")
+    inst = os.path.join(change.repo, "install.sh")
+    if not (os.path.isfile(leaks) and os.path.isfile(inst)):
+        return []
+    touched = [p for _, p, _, _ in change.files()
+               if p.startswith(("claude/", "copilot/")) or p in ("install.sh", "tests/work_export_leaks.py")]
+    if not touched:
+        return []
+    with tempfile.TemporaryDirectory(prefix="repo-check-export-") as tmp:
+        exp = subprocess.run(["bash", "install.sh", "--export", tmp],
+                             cwd=change.repo, capture_output=True, text=True, timeout=30)
+        if exp.returncode != 0:
+            msg = (exp.stderr or exp.stdout).strip().splitlines()
+            return [f"work-export: install.sh --export failed: {msg[0] if msg else exp.returncode}"]
+        chk = subprocess.run([sys.executable, leaks, "--repo", ".", "--export", tmp],
+                             cwd=change.repo, capture_output=True, text=True, timeout=30)
+        if chk.returncode == 0:
+            return []
+        lines = [line.strip() for line in (chk.stdout + "\n" + chk.stderr).splitlines() if line.strip()]
+        return [f"work-export: {line}" for line in lines[:5]] or ["work-export: work_export_leaks.py failed"]
+
+
 def pre_commit_problems(change):
-    return binary_problems(change) + cross_import_problems(change) + comment_problems(change)
+    return binary_problems(change) + cross_import_problems(change) + comment_problems(change) + work_export_problems(change)
 
 
 def main(argv=None):

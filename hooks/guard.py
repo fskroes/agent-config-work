@@ -103,10 +103,19 @@ def __getattr__(name):
 
 
 HOME = os.path.expanduser("~")
+SCRATCH_REPO_RE = re.compile(r"/claude-\d+/[^/]+/[^/]+/scratchpad(?:/|$)")
 LIVE_EDIT_ROOTS = tuple(os.path.join(HOME, d) + os.sep for d in
                         (".claude", ".codex", os.path.join(".copilot", "skills"), os.path.join(".copilot", "hooks"),
                          os.path.join(".gemini", "config"),
                          os.path.join(".t3", "userdata", "providers", "antigravity")))
+
+
+def is_scratch_path(path):
+    absp = os.path.abspath(os.path.expanduser(path))
+    t3_root = os.path.join(os.path.expanduser("~"), ".t3", "scratch")
+    if absp == t3_root or absp.startswith(t3_root + os.sep):
+        return True
+    return bool(SCRATCH_REPO_RE.search(absp))
 BANNED_PHRASES = ("here's the kicker", "here's the thing", "plot twist", "let me break this down",
                   "the bottom line", "make no mistake")
 MAIN = ("main", "master")
@@ -323,7 +332,7 @@ def check_home_child(path, p, copilot=False):
         if not path or not cwd or not isinstance(sid, str) or not sid or (copilot and p.get("agent_id")):
             return None
         absp = os.path.abspath(os.path.join(cwd, os.path.expanduser(path)))
-        if absp.startswith(LIVE_EDIT_ROOTS):
+        if absp.startswith(LIVE_EDIT_ROOTS) or is_scratch_path(absp):
             return None
         home_dir = nearest_dir(cwd)
         if not home_dir or not is_home_repo(home_dir):
@@ -368,7 +377,7 @@ def check_edit(path, cwd=None):
         return decide("deny", CHANGES_LOG_MSG)
     if SECRET_REF.search(absp):
         return decide("deny", SECRET_MSG)
-    if absp.startswith(LIVE_EDIT_ROOTS):
+    if absp.startswith(LIVE_EDIT_ROOTS) or is_scratch_path(absp):
         return None
     in_repo, solo, shared = repo_state(absp)
     if in_repo and shared and not solo:
@@ -1577,13 +1586,57 @@ def commit_comment_decision(cdir, commit_args, adds):
                           + " ".join(problems[:3]))
 
 
+PATH_VAR_REF = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
+
+
+def expand_path_vars(value, env_vars):
+    if "$" not in value or len(value) > 4096:
+        return value
+    home = os.path.expanduser("~")
+    def repl(m):
+        name = m.group(1) or m.group(2)
+        if name == "HOME":
+            return home
+        return env_vars.get(name, m.group(0))
+    return PATH_VAR_REF.sub(repl, value)
+
+
+def track_path_vars(raw_toks, env_vars):
+    if not raw_toks:
+        return
+    if raw_toks[0] == "unset":
+        for name in raw_toks[1:]:
+            if not name.startswith("-"):
+                env_vars.pop(name, None)
+        return
+    is_export = raw_toks[0] == "export"
+    items = raw_toks[1:] if is_export else raw_toks
+    if not is_export and not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok, re.S) for tok in items):
+        return
+    for tok in items:
+        m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", tok, re.S)
+        if not m:
+            continue
+        name, val = m.group(1), m.group(2)
+        expanded = expand_path_vars(val, env_vars)
+        if "$" not in expanded and "`" not in expanded and len(expanded) <= 4096:
+            env_vars[name] = expanded
+        else:
+            env_vars.pop(name, None)
+
+
 def check_bash(cmd, cwd):
     cwd = cwd or os.getcwd()
     states = {}
     adds = []
+    env_vars = {}
 
     def state(d):
-        d = os.path.normpath(os.path.join(cwd, os.path.expanduser(d))) if d else cwd
+        if d:
+            d = expand_path_vars(d, env_vars)
+            d = os.path.normpath(os.path.join(cwd, os.path.expanduser(d)))
+        else:
+            d = cwd
         if d not in states:
             states[d] = repo_state(d)
         return d, states[d]
@@ -1603,88 +1656,90 @@ def check_bash(cmd, cwd):
         printed = False
     if printed:
         return decide("deny", ENCODED_MSG)
-    for toks in segments(body):
-        if toks[0] == "cd" and len(toks) > 1:
-            cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(toks[1])))
-            continue
-        if not capped(toks) and os.path.isfile(CAPPED_RUN_PATH):
-            heavy = heavy_run(toks)
-            if heavy:
-                return decide("deny", UNBOUNDED_MSG.format(cmd=heavy))
-        sub, rest, cdir = strip_git(toks)
-        if sub in ("commit", "push", "merge", "rebase", "am") and "--no-verify" in rest:
-            return decide("deny", "no-verify: never skip hooks. Fix what the hook reports.")
-        if sub == "commit" and any(re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in rest):
-            return decide("deny", "no-verify: git commit -n skips hooks. Fix what the hook reports.")
-        if sub == "commit":
-            r = check_text(cmd, "commit message")
-            if r:
-                return r
-            r = commit_comment_decision(os.path.normpath(os.path.join(cwd, os.path.expanduser(cdir))) if cdir else cwd,
-                                        rest, adds)
-            if r:
-                return r
-        if sub in ("add", "stage"):
-            adds.append(rest)
-            found, dynamic = staged_secrets(state(cdir)[0], rest, "`" in body and add_has_backtick(body))
-            if found:
-                return decide("deny", (STAGE_DYNAMIC_MSG if dynamic else STAGE_MSG).format(files=", ".join(found)))
-        if sub == "push":
-            force = any(a in ("-f", "--force") or a.startswith("--force-with-lease") or a.startswith("+")
-                        for a in rest)
-            targets = [a.split(":")[-1].lstrip("+").removeprefix("refs/heads/") for a in rest if not a.startswith("-")][1:]
-            to_main = any(t in MAIN for t in targets)
-            if force and to_main:
-                return decide("deny", "force-push: never force push to main or master.")
-            if force and not ("--force-if-includes" in rest and any(a.startswith("--force-with-lease") for a in rest)):
-                return decide("deny", "force-push: use git push --force-with-lease --force-if-includes on your own "
-                                      "session branch. Plain --force or --force-with-lease alone can destroy a teammate's commit.")
-            if to_main and not state(cdir)[1][1]:
-                return decide("deny", "push-main: this repo is team mode. Push your branch and open a PR.")
-        if sub in ("switch", "checkout"):
-            d, (_, solo, shared) = state(cdir)
-            if shared and not solo:
-                pos = [a for a in rest if not a.startswith("-")]
-                changes_branch = (sub == "switch" or any(a in ("-b", "-B", "--orphan", "--detach") for a in rest)
-                                  or ("--" not in rest and len(pos) == 1 and (pos[0] == "-" or is_branch(d, pos[0])
-                                                                              or is_commit_not_path(d, pos[0]))))
-                if changes_branch:
-                    return decide("deny", "branch-in-shared: never switch branches in the shared checkout. "
-                                          "Other sessions work here. Use your worktree.")
-        if sub == "reset" and "--hard" in rest:
-            return decide("ask", "destructive: git reset --hard drops uncommitted work. Confirm with Fernando.")
-        if sub == "clean" and any(re.match(r"^-[a-zA-Z]*f", a) or a == "--force" for a in rest):
-            return decide("ask", "destructive: git clean -f deletes untracked files. Confirm with Fernando.")
-        if toks and os.path.basename(toks[0]) == "rm" and {"r", "f"} <= rm_flags(toks[1:]):
-            paths = [a for a in toks[1:] if not a.startswith("-")]
-            if any(p.rstrip("/*") in ("", "~", "$HOME", "${HOME}", HOME, ".", "..") for p in paths):
-                return decide("ask", "destructive: rm -rf on a root, home or whole-directory path. Confirm with Fernando.")
-        if toks and toks[0] == "gh" and len(toks) > 2 and toks[1] in ("pr", "issue") and toks[2] in ("create", "edit", "comment"):
-            r = check_text(cmd, "PR text" if toks[1] == "pr" else "issue text")
-            if r:
-                return r
-        if toks and toks[0] == "gh" and "create" in toks and gh_words(toks)[:2] == ["pr", "create"]:
-            rest_pr = toks[toks.index("create") + 1:]
-            try:
-                r = check_stacked_pr(pr_create_base(rest_pr), cwd) or check_pr_body(rest_pr, cwd, heredocs)
-            except Exception:
-                r = None
-            if r:
-                return r
-        if sub == "config":
-            key = config_write_key(rest)
-            if key and SELF_MERGE_KEYS.fullmatch(key):
-                return decide("deny", SELF_MERGE_CONFIG)
-        gw = gh_words(toks) if toks and os.path.basename(toks[0]) == "gh" else []
-        if gw[:2] == ["pr", "merge"] or (gw[:1] == ["api"] and any(
-                re.search(r"pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|enqueuePullRequest", a) for a in toks)):
-            d, (in_repo, solo, _) = state(None)
-            if in_repo and "verify" in agent_config.both("selfMerge", d, "--local", "--no-includes"):
-                return decide("deny", "self-merge: this repo merges its own PRs only through "
-                                      "bash ~/.claude/scripts/self-merge.sh, which runs the tests and verify on the "
-                                      "rebased head and merges that PR head only.")
-            if not solo:
-                return decide("ask", "merge-own: in a team repo a human merges the PR. Confirm with Fernando.")
+    for raw_toks in raw_segments(body):
+        track_path_vars(raw_toks, env_vars)
+        for toks in unwrap(raw_toks, 0):
+            if toks[0] == "cd" and len(toks) > 1 and toks[1] != "-":
+                target = expand_path_vars(toks[1], env_vars)
+                cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(target)))
+                continue
+            if not capped(toks) and os.path.isfile(CAPPED_RUN_PATH):
+                heavy = heavy_run(toks)
+                if heavy:
+                    return decide("deny", UNBOUNDED_MSG.format(cmd=heavy))
+            sub, rest, cdir = strip_git(toks)
+            if sub in ("commit", "push", "merge", "rebase", "am") and "--no-verify" in rest:
+                return decide("deny", "no-verify: never skip hooks. Fix what the hook reports.")
+            if sub == "commit" and any(re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in rest):
+                return decide("deny", "no-verify: git commit -n skips hooks. Fix what the hook reports.")
+            if sub == "commit":
+                r = check_text(cmd, "commit message")
+                if r:
+                    return r
+                r = commit_comment_decision(state(cdir)[0], rest, adds)
+                if r:
+                    return r
+            if sub in ("add", "stage"):
+                adds.append(rest)
+                found, dynamic = staged_secrets(state(cdir)[0], rest, "`" in body and add_has_backtick(body))
+                if found:
+                    return decide("deny", (STAGE_DYNAMIC_MSG if dynamic else STAGE_MSG).format(files=", ".join(found)))
+            if sub == "push":
+                force = any(a in ("-f", "--force") or a.startswith("--force-with-lease") or a.startswith("+")
+                            for a in rest)
+                targets = [a.split(":")[-1].lstrip("+").removeprefix("refs/heads/") for a in rest if not a.startswith("-")][1:]
+                to_main = any(t in MAIN for t in targets)
+                if force and to_main:
+                    return decide("deny", "force-push: never force push to main or master.")
+                if force and not ("--force-if-includes" in rest and any(a.startswith("--force-with-lease") for a in rest)):
+                    return decide("deny", "force-push: use git push --force-with-lease --force-if-includes on your own "
+                                          "session branch. Plain --force or --force-with-lease alone can destroy a teammate's commit.")
+                if to_main and not state(cdir)[1][1]:
+                    return decide("deny", "push-main: this repo is team mode. Push your branch and open a PR.")
+            if sub in ("switch", "checkout"):
+                d, (_, solo, shared) = state(cdir)
+                if shared and not solo and not is_scratch_path(d):
+                    pos = [a for a in rest if not a.startswith("-")]
+                    changes_branch = (sub == "switch" or any(a in ("-b", "-B", "--orphan", "--detach") for a in rest)
+                                      or ("--" not in rest and len(pos) == 1 and (pos[0] == "-" or is_branch(d, pos[0])
+                                                                                  or is_commit_not_path(d, pos[0]))))
+                    if changes_branch:
+                        return decide("deny", "branch-in-shared: never switch branches in the shared checkout. "
+                                              "Other sessions work here. Use your worktree.")
+            if sub == "reset" and "--hard" in rest:
+                return decide("ask", "destructive: git reset --hard drops uncommitted work. Confirm with Fernando.")
+            if sub == "clean" and any(re.match(r"^-[a-zA-Z]*f", a) or a == "--force" for a in rest):
+                return decide("ask", "destructive: git clean -f deletes untracked files. Confirm with Fernando.")
+            if toks and os.path.basename(toks[0]) == "rm" and {"r", "f"} <= rm_flags(toks[1:]):
+                paths = [a for a in toks[1:] if not a.startswith("-")]
+                if any(p.rstrip("/*") in ("", "~", "$HOME", "${HOME}", HOME, ".", "..") for p in paths):
+                    return decide("ask", "destructive: rm -rf on a root, home or whole-directory path. Confirm with Fernando.")
+            if toks and toks[0] == "gh" and len(toks) > 2 and toks[1] in ("pr", "issue") and toks[2] in ("create", "edit", "comment"):
+                r = check_text(cmd, "PR text" if toks[1] == "pr" else "issue text")
+                if r:
+                    return r
+            if toks and toks[0] == "gh" and "create" in toks and gh_words(toks)[:2] == ["pr", "create"]:
+                rest_pr = toks[toks.index("create") + 1:]
+                try:
+                    r = check_stacked_pr(pr_create_base(rest_pr), cwd) or check_pr_body(rest_pr, cwd, heredocs)
+                except Exception:
+                    r = None
+                if r:
+                    return r
+            if sub == "config":
+                key = config_write_key(rest)
+                if key and SELF_MERGE_KEYS.fullmatch(key):
+                    return decide("deny", SELF_MERGE_CONFIG)
+            gw = gh_words(toks) if toks and os.path.basename(toks[0]) == "gh" else []
+            if gw[:2] == ["pr", "merge"] or (gw[:1] == ["api"] and any(
+                    re.search(r"pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|enqueuePullRequest", a) for a in toks)):
+                d, (in_repo, solo, _) = state(None)
+                if in_repo and "verify" in agent_config.both("selfMerge", d, "--local", "--no-includes"):
+                    return decide("deny", "self-merge: this repo merges its own PRs only through "
+                                          "bash ~/.claude/scripts/self-merge.sh, which runs the tests and verify on the "
+                                          "rebased head and merges that PR head only.")
+                if not solo:
+                    return decide("ask", "merge-own: in a team repo a human merges the PR. Confirm with Fernando.")
     try:
         asks = "sudo" in cmd and runs_sudo(cmd)
     except Exception:
@@ -1789,8 +1844,8 @@ def transcript_has_triage(path, lo=0):
 
 
 def triage_marker(sid):
-    return os.path.join(os.environ.get("GUARD_TRIAGE_DIR") or os.environ.get("TMPDIR") or "/tmp",
-                        "claude-triage-" + re.sub(r"[^\w.-]", "_", str(sid))[:80])
+    base = os.environ.get("GUARD_TRIAGE_DIR") or os.path.join(HOME, ".local", "state", "agent-triage")
+    return os.path.join(base, "claude-triage-" + re.sub(r"[^\w.-]", "_", str(sid))[:80])
 
 
 def check_triage(p, paths=None, copilot=False):
@@ -1815,6 +1870,7 @@ def check_triage(p, paths=None, copilot=False):
         time.sleep(wait)
         found, size = transcript_has_triage(tp, size)
     if found:
+        os.makedirs(os.path.dirname(base), exist_ok=True)
         open(base + ".found", "w").close()
         return None
     os.makedirs(os.path.dirname(base), exist_ok=True)
