@@ -6,7 +6,7 @@ Usage:
   repo_check.py pre-commit [--repo DIR]
 
 commit-msg stops a message with:
-  em-dash, words, co-author   the guard's own checks (claude/hooks/guard.py check_text)
+  em-dash, words, ai-vocab, co-author   the guard's own checks (claude/hooks/guard.py check_text)
   no-test     the staged change adds a new function or method definition with a body (Python, JS and
               TS, Swift, Go, Rust, Kotlin) in a code file, and no test, eval or verify path.
               Exempt: a line `No-test: <reason>` in the body of the message. A change inside an existing

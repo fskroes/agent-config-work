@@ -1,6 +1,6 @@
 ---
 name: critic
-description: "Cold critic pass on a deliverable against a named reference, in a fresh context that never saw the builder's reasoning. Use for the one critic pass a medium task gets and for every round of the large-task loop. Arguments: the deliverable (path, branch, diff, URL) and the reference (the real thing, the best-in-class analog, or the path of the frozen rubric)."
+description: "Cold critic pass on a deliverable against a named reference in a fresh context without the builder's reasoning. Use for medium-task and large-task review rounds. Args: deliverable (path/branch/diff/URL) and reference (real thing, analog, or frozen rubric)."
 context: fork
 agent: reviewer
 ---

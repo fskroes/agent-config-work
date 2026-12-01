@@ -1,6 +1,6 @@
 ---
 name: verify-examples
-description: Three-pass verification of everything a reader will copy and run (commands, prompts, exercises, numbers, links) before docs, a tutorial, a prompt, or a report ships, with a verification log for what could not be checked. Invoke when the deliverable is text other people will act on.
+description: "Three-pass verification of runnable reader examples (commands, prompts, exercises, numbers, links) with a verification log before shipping docs, tutorials, prompts, or reports."
 ---
 
 # Verify every example you ship: three passes, minimum

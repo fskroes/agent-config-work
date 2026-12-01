@@ -32,7 +32,10 @@ Rules (each one names the CLAUDE.md section it enforces):
                     file: Fernando sets what may merge without a human merge ("Branching")
   destructive       git reset --hard, git clean -f, rm -rf on / or ~  -> ask  ("Safety")
   empty-var-path    rm/rsync/cp/mv on a path that starts with $VAR/ when VAR may be empty -> ask ("Safety")
-  em-dash / phrase  em dash or a banned phrase in a commit, PR or issue text  ("How Fernando wants to be talked to")
+  em-dash / phrase  em dash, banned phrase or AI vocabulary (ai-vocab) in a commit, PR or issue text
+                                                                              ("How Fernando wants to be talked to")
+  production-confirm  Bash that deploys to production (wrangler/fly deploy, vercel --prod, kubectl mutate)
+                    or restarts/stops a remote service over ssh -> ask        ("Safety")
   co-author         a Copilot co-author line in a commit message or PR
   unbounded-test    swift test/build, xcodebuild build/test or a make test target that does not go
                     through ~/.claude/scripts/capped_run.py                   ("Tests and evals")
@@ -118,6 +121,17 @@ def is_scratch_path(path):
     return bool(SCRATCH_REPO_RE.search(absp))
 BANNED_PHRASES = ("here's the kicker", "here's the thing", "plot twist", "let me break this down",
                   "the bottom line", "make no mistake")
+AI_VOCAB = ("delve", "crucial", "comprehensive", "nuanced", "multifaceted", "furthermore", "moreover",
+            "pivotal", "tapestry", "foster", "intricate", "vibrant", "fundamental", "interplay")
+AI_VOCAB_RE = re.compile(r"\b(?:" + "|".join(AI_VOCAB) + r")\b", re.I)
+PROD_REMOTE_OP = re.compile(
+    r"\b(?:launchctl\s+(?:kickstart|bootout|bootstrap|stop|unload|load)\b"
+    r"|systemctl\s+(?:restart|stop|reload|start)\b"
+    r"|docker(?:\s+compose|-compose)\s+(?:up|down|restart)\b"
+    r"|pm2\s+(?:restart|reload|stop|delete)\b)"
+    r"|(?:^|[\s;&|])(?:\./|scripts/)deploy\b",
+    re.I,
+)
 MAIN = ("main", "master")
 SELF_MERGE_KEYS = re.compile(r"(agent|claude)(\.(selfmerge|selfmergeexclude|selfmergemethod|verifycmd|testcmd|verify|home|cleanup|cleanuphome|cleanupcap|comments|offload|claudedelegate))?",
                              re.I)
@@ -1217,6 +1231,80 @@ def check_text(text, where):
     for p in BANNED_PHRASES:
         if p in low:
             return decide("deny", f"words: the {where} contains the banned phrase '{p}'.")
+    m = AI_VOCAB_RE.search(text)
+    if m:
+        return decide("deny", f"ai-vocab: the {where} contains AI vocabulary '{m.group(0).lower()}'. Use a plain word.")
+    return None
+
+
+def subcmd_positionals(rest, val_flags):
+    pos, skip = [], False
+    for a in rest:
+        if skip:
+            skip = False
+        elif a == "--":
+            break
+        elif a in val_flags:
+            skip = True
+        elif a.startswith("-"):
+            continue
+        else:
+            pos.append(a)
+    return pos
+
+
+def production_op(toks, heredocs=""):
+    if not toks:
+        return None
+    i = 0
+    if os.path.basename(toks[0]) in ("npx", "pnpx", "bunx"):
+        i = 1
+        while i < len(toks) and toks[i].startswith("-"):
+            i += 1
+    if i >= len(toks):
+        return None
+    base, rest = os.path.basename(toks[i]), toks[i + 1:]
+    if base == "wrangler":
+        pos = subcmd_positionals(rest, {"-e", "--env", "-c", "--config", "--cwd"})
+        if (pos and pos[0] == "deploy") or pos[:2] == ["pages", "deploy"]:
+            return "wrangler deploy"
+    if base in ("fly", "flyctl"):
+        pos = subcmd_positionals(rest, {"-a", "--app", "-c", "--config", "-r", "--region", "-t", "--access-token"})
+        if pos and pos[0] == "deploy":
+            return f"{base} deploy"
+    if base == "vercel" and any(a in ("--prod", "--target=production") for a in rest):
+        return "vercel --prod"
+    if base == "kubectl":
+        pos = subcmd_positionals(rest, {"-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user", "-f", "--filename"})
+        if pos and pos[0] in ("apply", "delete", "rollout", "scale", "patch"):
+            return f"kubectl {pos[0]}"
+    if base == "ssh":
+        j, skip = 0, False
+        ssh_val = {"-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"}
+        while j < len(rest):
+            if skip:
+                skip = False
+            elif rest[j] in ssh_val:
+                skip = True
+            elif rest[j].startswith("-"):
+                pass
+            else:
+                j += 1
+                break
+            j += 1
+        remote = " ".join(rest[j:])
+        if heredocs:
+            remote = f"{remote}\n{heredocs}"
+        m = PROD_REMOTE_OP.search(remote)
+        if m:
+            return f"ssh {m.group(0)}"
+    if base == "mini" and (toks[i] == "mini" or toks[i].endswith("/scripts/mini")):
+        remote = " ".join(rest)
+        if heredocs:
+            remote = f"{remote}\n{heredocs}"
+        m = PROD_REMOTE_OP.search(remote)
+        if m:
+            return f"mini {m.group(0)}"
     return None
 
 
@@ -1714,6 +1802,9 @@ def check_bash(cmd, cwd):
                 paths = [a for a in toks[1:] if not a.startswith("-")]
                 if any(p.rstrip("/*") in ("", "~", "$HOME", "${HOME}", HOME, ".", "..") for p in paths):
                     return decide("ask", "destructive: rm -rf on a root, home or whole-directory path. Confirm with Fernando.")
+            op = production_op(toks, heredocs)
+            if op:
+                return decide("ask", f"production-confirm: {op} touches production. Confirm with Fernando.")
             if toks and toks[0] == "gh" and len(toks) > 2 and toks[1] in ("pr", "issue") and toks[2] in ("create", "edit", "comment"):
                 r = check_text(cmd, "PR text" if toks[1] == "pr" else "issue text")
                 if r:
