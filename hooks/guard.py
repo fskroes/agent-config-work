@@ -84,6 +84,11 @@ Rules (each one names the CLAUDE.md section it enforces):
                     in one message would all pass a count taken before any of them starts
   pr-body           gh pr create with no body or with --fill, or a body that does not say how it was tested
                     and what outcome it moves                                 ("After every task")
+  claude-delegate   under --format antigravity: a delegate_task, t3_thread_launch or create_threads call
+                    targeting claudeAgent (providerInstanceId, driverKind, provider or instanceId).
+                    Antigravity sessions keep subagents on Antigravity (invoke_subagent or providerInstanceId
+                    "antigravity"). git config agent.claudeDelegate allow lifts it; Fernando sets that key,
+                    never an agent                                            ("Antigravity Harness Notes")
 """
 import collections, glob, importlib.util, json, os, posixpath, re, shlex, subprocess, sys, time
 
@@ -105,11 +110,11 @@ LIVE_EDIT_ROOTS = tuple(os.path.join(HOME, d) + os.sep for d in
 BANNED_PHRASES = ("here's the kicker", "here's the thing", "plot twist", "let me break this down",
                   "the bottom line", "make no mistake")
 MAIN = ("main", "master")
-SELF_MERGE_KEYS = re.compile(r"(agent|claude)(\.(selfmerge|selfmergeexclude|selfmergemethod|verifycmd|testcmd|verify|home|cleanup|cleanuphome|cleanupcap|comments|offload))?",
+SELF_MERGE_KEYS = re.compile(r"(agent|claude)(\.(selfmerge|selfmergeexclude|selfmergemethod|verifycmd|testcmd|verify|home|cleanup|cleanuphome|cleanupcap|comments|offload|claudedelegate))?",
                              re.I)
 SELF_MERGE_CONFIG = ("self-merge-config: Fernando sets agent.selfMerge, verifyCmd, testCmd, selfMergeExclude, "
-                     "selfMergeMethod, verify, home, cleanup, cleanupHome, cleanupCap, comments and offload, never an agent. They decide what merges without Fernando, "
-                     "which repos need a verify skill, which repo is the Home Repo, where cleanup issues go and how many may be open, which repo may hold code comments and whether heavy agent work may run on a production host. The old names claude.<key> count too. Give Fernando the git config command to run with the ! prefix.")
+                     "selfMergeMethod, verify, home, cleanup, cleanupHome, cleanupCap, comments, offload and claudeDelegate, never an agent. They decide what merges without Fernando, "
+                     "which repos need a verify skill, which repo is the Home Repo, where cleanup issues go and how many may be open, which repo may hold code comments, whether heavy agent work may run on a production host and whether Antigravity may delegate to claudeAgent. The old names claude.<key> count too. Give Fernando the git config command to run with the ! prefix.")
 GH_VALUE_FLAGS = ("-R", "--repo", "--hostname")
 CHANGES_LOG = os.sep + os.path.join("claude", "agent-metrics", "changes.md")
 CHANGES_LOG_MSG = ("changes-log: changes.md is in the shared checkout of agent-config. A row written here is never "
@@ -1932,6 +1937,73 @@ def offload_what(tool, ti):
     return None
 
 
+CLAUDE_DELEGATE_PROVIDERS = {"claudeagent", "claude", "claude-agent"}
+CLAUDE_DELEGATE_MSG = ("claude-delegate: {what} targets Claude (claudeAgent) from an Antigravity session. "
+                       "Keep subagents, critics, and trail reviews on Antigravity: use invoke_subagent or "
+                       "delegate_task with target.providerInstanceId \"antigravity\" instead. "
+                       "Fernando can allow claudeAgent delegation after a Claude reset with: "
+                       "git config --global agent.claudeDelegate allow")
+
+
+def _as_dict(obj):
+    if isinstance(obj, dict):
+        return obj
+    if isinstance(obj, str):
+        try:
+            decoded = json.loads(obj)
+            if isinstance(decoded, dict):
+                return decoded
+        except ValueError:
+            pass
+    return None
+
+
+def _targets_claude(obj):
+    d = _as_dict(obj)
+    if not d:
+        return False
+    for k in ("providerInstanceId", "driverKind", "provider", "instanceId"):
+        v = d.get(k)
+        if isinstance(v, str) and v.strip().lower() in CLAUDE_DELEGATE_PROVIDERS:
+            return True
+    return False
+
+
+def claude_delegate_what(tool, ti):
+    if tool == "mcp__t3-code__delegate_task":
+        if _targets_claude(ti.get("target")):
+            return "a delegate_task call"
+    elif tool == "mcp__t3-code__t3_thread_launch":
+        if _targets_claude(ti.get("modelSelection")) or _targets_claude(ti.get("target")):
+            return "a t3_thread_launch call"
+    elif tool == "mcp__t3-code__create_threads":
+        threads = ti.get("threads")
+        if isinstance(threads, str):
+            try:
+                threads = json.loads(threads)
+            except ValueError:
+                threads = None
+        if isinstance(threads, list) and any(
+            isinstance(t, dict) and (_targets_claude(t.get("target")) or _targets_claude(t.get("modelSelection")))
+            for t in threads
+        ):
+            return "a create_threads call"
+    return None
+
+
+def check_claude_delegate(p, antigravity):
+    if not antigravity:
+        return None
+    tool, ti = p.get("tool_name", ""), p.get("tool_input") or {}
+    what = claude_delegate_what(tool, ti)
+    if not what:
+        return None
+    where = p.get("cwd") or os.getcwd()
+    if (agent_config.get("claudeDelegate", where) or "").strip().lower() == "allow":
+        return None
+    return decide("deny", CLAUDE_DELEGATE_MSG.format(what=what))
+
+
 def check_offload(p):
     tool, ti = p.get("tool_name", ""), p.get("tool_input") or {}
     if not (tool == "Workflow" or tool in OFFLOAD_AGENT_TOOLS or tool.startswith("mcp__t3-code__") or tool == "Bash"):
@@ -2082,7 +2154,7 @@ def main(argv=None):
                 while where and not os.path.isdir(where):
                     where = os.path.dirname(where)
         elif not copilot and (tool == "Workflow" or tool in OFFLOAD_AGENT_TOOLS or tool.startswith("mcp__t3-code__")):
-            r = check_offload(p)
+            r = check_offload(p) or check_claude_delegate(p, antigravity)
             if not r and tool == "mcp__t3-code__pull_request_create":
                 r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
         elif tool == "pull_request_create":
