@@ -1939,8 +1939,9 @@ def offload_what(tool, ti):
 
 CLAUDE_DELEGATE_PROVIDERS = {"claudeagent", "claude", "claude-agent"}
 CLAUDE_DELEGATE_MSG = ("claude-delegate: {what} targets Claude (claudeAgent) from an Antigravity session. "
-                       "Keep subagents, critics, and trail reviews on Antigravity: use invoke_subagent or "
-                       "delegate_task with target.providerInstanceId \"antigravity\" instead. "
+                       "Keep subagents, critics, and trail reviews on Antigravity: use invoke_subagent "
+                       "(inheriting the parent's model), or delegate_task with target.providerInstanceId "
+                       "\"antigravity\" only when a different model or worktree is specified. "
                        "Fernando can allow claudeAgent delegation after a Claude reset with: "
                        "git config --global agent.claudeDelegate allow")
 
