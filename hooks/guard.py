@@ -1200,15 +1200,27 @@ def gh_words(toks):
     return out
 
 
+CONFIG_READ_FLAGS = frozenset({"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"})
+CONFIG_WRITE_FLAGS = frozenset({"--unset", "--unset-all", "--add", "--replace-all", "--rename-section", "--remove-section"})
+
+
 def config_write_key(rest):
-    pos, flags, skip = [], set(), False
+    pos, flags, skip, end_opts = [], set(), False, False
     for a in rest:
         if skip:
             skip = False
+        elif end_opts:
+            pos.append(a)
+        elif a == "--":
+            end_opts = True
         elif a in ("-f", "--file", "--blob", "--type", "--default", "--comment", "--value"):
             skip = True
         elif a.startswith("-"):
-            flags.add(a.split("=")[0])
+            flag = a.split("=")[0]
+            if flag in CONFIG_READ_FLAGS and pos:
+                pos.append(a)
+            else:
+                flags.add(flag)
         else:
             pos.append(a)
     if not pos or pos[0] in ("get", "list"):
@@ -1216,8 +1228,9 @@ def config_write_key(rest):
     verb = pos[0] in ("set", "unset", "rename-section", "remove-section")
     if verb:
         pos = pos[1:]
-    writes = verb or len(pos) >= 2 or flags & {"--unset", "--unset-all", "--add", "--replace-all",
-                                               "--rename-section", "--remove-section"}
+    if not verb and (flags & CONFIG_READ_FLAGS) and not (flags & CONFIG_WRITE_FLAGS):
+        return None
+    writes = verb or len(pos) >= 2 or (flags & CONFIG_WRITE_FLAGS)
     return pos[0] if writes and pos else None
 
 
@@ -1675,6 +1688,20 @@ def commit_comment_decision(cdir, commit_args, adds):
 
 
 PATH_VAR_REF = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
+DEFAULT_HEAD_CMD = re.compile(
+    r"^git(?:\s+-C\s+([^\s;|&`$()]+))?\s+(?:"
+    r"symbolic-ref(?:\s+-(?:q|-[a-z-]+))*\s+refs/remotes/origin/HEAD"
+    r"|rev-parse(?:\s+-(?:q|-[a-z-]+))*\s+origin/HEAD"
+    r")(?:\s+2>/dev/null)?$"
+)
+DEFAULT_HEAD_SUB = re.compile(
+    r"^\$\(\s*git(?:\s+-C\s+([^\s;|&`$()]+))?\s+(?:"
+    r"symbolic-ref(?:\s+-(?:q|-[a-z-]+))*\s+refs/remotes/origin/HEAD"
+    r"|rev-parse(?:\s+-(?:q|-[a-z-]+))*\s+origin/HEAD"
+    r")(?:\s+2>/dev/null)?\s*\)$"
+)
+PENDING_SUB_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=\$$")
+ORIGIN_STRIP_VAR = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?:#origin/|##\*/)\}$")
 
 
 def expand_path_vars(value, env_vars):
@@ -1689,13 +1716,15 @@ def expand_path_vars(value, env_vars):
     return PATH_VAR_REF.sub(repl, value)
 
 
-def track_path_vars(raw_toks, env_vars):
+def track_path_vars(raw_toks, env_vars, default_ref_vars=None, cwd=None):
     if not raw_toks:
         return
     if raw_toks[0] == "unset":
         for name in raw_toks[1:]:
             if not name.startswith("-"):
                 env_vars.pop(name, None)
+                if default_ref_vars is not None:
+                    default_ref_vars.pop(name, None)
         return
     is_export = raw_toks[0] == "export"
     items = raw_toks[1:] if is_export else raw_toks
@@ -1706,6 +1735,15 @@ def track_path_vars(raw_toks, env_vars):
         if not m:
             continue
         name, val = m.group(1), m.group(2)
+        if default_ref_vars is not None:
+            sm = DEFAULT_HEAD_SUB.match(val.strip())
+            if sm:
+                target = sm.group(1)
+                var_dir = os.path.normpath(os.path.join(cwd or os.getcwd(), os.path.expanduser(expand_path_vars(target, env_vars)))) if target else (cwd or os.getcwd())
+                default_ref_vars[name] = var_dir
+                env_vars.pop(name, None)
+                continue
+            default_ref_vars.pop(name, None)
         expanded = expand_path_vars(val, env_vars)
         if "$" not in expanded and "`" not in expanded and len(expanded) <= 4096:
             env_vars[name] = expanded
@@ -1713,11 +1751,28 @@ def track_path_vars(raw_toks, env_vars):
             env_vars.pop(name, None)
 
 
+def resolve_pr_base(base, env_vars, default_ref_vars, repo):
+    if not base:
+        return base
+    m = ORIGIN_STRIP_VAR.match(base)
+    if m:
+        name = m.group(1)
+        if name in default_ref_vars:
+            return default_branch_of(default_ref_vars[name]) or base
+        if name in env_vars:
+            val = env_vars[name]
+            return val.split("/", 1)[1] if val.startswith("origin/") else val
+    return expand_path_vars(base, env_vars)
+
+
 def check_bash(cmd, cwd):
     cwd = cwd or os.getcwd()
     states = {}
     adds = []
     env_vars = {}
+    default_ref_vars = {}
+    pending_sub = None
+    last_sub_var = None
 
     def state(d):
         if d:
@@ -1744,8 +1799,28 @@ def check_bash(cmd, cwd):
         printed = False
     if printed:
         return decide("deny", ENCODED_MSG)
-    for raw_toks in raw_segments(body):
-        track_path_vars(raw_toks, env_vars)
+    for before, raw_toks, after in raw_segments(body, seps=True):
+        if last_sub_var is not None:
+            if before == ")":
+                default_ref_vars.pop(last_sub_var, None)
+            last_sub_var = None
+        if pending_sub is not None:
+            if before == "(" and after in (")", ");", ")&&", ")||", ")\n"):
+                dm = DEFAULT_HEAD_CMD.match(" ".join(raw_toks).strip())
+                if dm:
+                    target = dm.group(1)
+                    var_dir = os.path.normpath(os.path.join(cwd, os.path.expanduser(expand_path_vars(target, env_vars)))) if target else cwd
+                    default_ref_vars[pending_sub] = var_dir
+                    env_vars.pop(pending_sub, None)
+                    last_sub_var = pending_sub
+            pending_sub = None
+        sub_items = raw_toks[1:] if raw_toks[:1] == ["export"] else raw_toks
+        pm = PENDING_SUB_ASSIGN.match(sub_items[-1]) if sub_items else None
+        if pm and after == "(" and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", t, re.S) for t in sub_items):
+            pending_sub = pm.group(1)
+            default_ref_vars.pop(pending_sub, None)
+            env_vars.pop(pending_sub, None)
+        track_path_vars(raw_toks, env_vars, default_ref_vars, cwd)
         for toks in unwrap(raw_toks, 0):
             if toks[0] == "cd" and len(toks) > 1 and toks[1] != "-":
                 target = expand_path_vars(toks[1], env_vars)
@@ -1812,7 +1887,8 @@ def check_bash(cmd, cwd):
             if toks and toks[0] == "gh" and "create" in toks and gh_words(toks)[:2] == ["pr", "create"]:
                 rest_pr = toks[toks.index("create") + 1:]
                 try:
-                    r = check_stacked_pr(pr_create_base(rest_pr), cwd) or check_pr_body(rest_pr, cwd, heredocs)
+                    base_ref = resolve_pr_base(pr_create_base(rest_pr), env_vars, default_ref_vars, cwd)
+                    r = check_stacked_pr(base_ref, cwd) or check_pr_body(rest_pr, cwd, heredocs)
                 except Exception:
                     r = None
                 if r:

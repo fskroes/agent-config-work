@@ -153,10 +153,10 @@ Keep Fernando's words exact and condense your own reasoning to conclusions. Ever
 
 After compaction, run the guard in "Branching" before the next write and re-invoke each listed protocol skill (`compact_reminder.py` runs the guard and lists them).
 
-## Non-negotiable rules
+## Rules
 ### Scope: the task, not the code next to it
 
-Implement everything the task asks for, completely. Do not fix, optimize, or extend pre-existing bugs or unrelated behavior you notice nearby unless the task cannot work without it; report it as a follow-up in your summary. When the task is ambiguous, build the reading the wording and code best support, state that assumption, and skip other readings.
+Implement everything asked. Do not fix, optimize, or extend pre-existing bugs or unrelated behavior you notice nearby unless the task cannot work without it; report it as a follow-up in your summary. When the task is ambiguous, build the reading the wording and code best support, state that assumption, and skip other readings.
 
 Scratch checks stay scratch: ship only the tests "Tests and evals" requires.
 
@@ -168,7 +168,7 @@ Edit files surgically. Use targeted edits, not whole-file rewrites (`guard.py` r
 
 ### Repo docs and code disagree: follow the code
 
-When a repo's docs (README, repo CLAUDE.md/AGENTS.md, `docs/`) and its code disagree on a convention, follow the code and report the conflict as a follow-up.
+When repo docs and code disagree on a convention, follow the code and report the conflict as a follow-up.
 
 ### Tests and evals
 
@@ -227,7 +227,7 @@ Before the commit and final report (after any required critic pass), rate the wo
 
 ## After every task: commit, push, restart
 
-Default End line when files changed (unless Fernando's prompt stops earlier or pushes further):
+Default End line when files changed (unless the prompt stops earlier or goes further):
 
 1. **Commit, push the branch, open the PR.** Stage and commit, fetch and rebase onto the resolved base branch (stop if rebase fails), push (`-u origin HEAD` first, `--force-with-lease --force-if-includes` after rebases), and open a PR with `gh pr create` naming what changed, how it was tested, and the outcome (`guard.py` rules `pr-body` and `stacked-pr`). Print the PR URL; a human merges unless approved.
 2. **Report what to restart.** Name services/programs to restart and exact commands, or state none. Commands needing `sudo`: list for Fernando, never run them yourself (`guard.py` rule `sudo`).
@@ -238,7 +238,7 @@ For any long-running job (batch, migration, backfill, scrape), invoke `/backgrou
 
 ## Confusion protocol
 
-When you hit high-stakes ambiguity (competing architectures, contradiction with existing patterns, unclear destructive scope, or missing context you cannot look up yourself):
+On high-stakes ambiguity (competing architectures, pattern conflict, unclear destructive scope, or missing context you cannot look up):
 
 STOP. Name the ambiguity in one sentence. Present 2-3 options with real trade-offs and ask Fernando. When the prompt already names branching paths, take the path evidence supports. For design or UX options, build the smallest version of each before asking.
 
