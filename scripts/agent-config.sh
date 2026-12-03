@@ -26,3 +26,19 @@ agent_cfg_union() {
   [ -n "$a" ] || return 1
   printf '%s\n' "$a"
 }
+
+resolve_base() {
+  local c
+  if [ -n "${1:-}" ]; then
+    case "$1" in -*) echo "STOP: base $1 starts with a dash"; return 1 ;; esac
+    for c in "origin/$1" "$1"; do
+      git rev-parse -q --verify "$c^{commit}" >/dev/null && { printf '%s\n' "$c"; return 0; }
+    done
+    echo "STOP: base $1 is not a branch, tag or commit here"; return 1
+  fi
+  c=$(git symbolic-ref -q --short refs/remotes/origin/HEAD) && { printf '%s\n' "$c"; return 0; }
+  for c in origin/main origin/master main master; do
+    git rev-parse -q --verify "$c" >/dev/null && { printf '%s\n' "$c"; return 0; }
+  done
+  echo "STOP: cannot find a base branch"; return 1
+}

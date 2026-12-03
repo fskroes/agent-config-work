@@ -85,7 +85,7 @@ The git config keys of this setup are named `agent.<key>` (`agent.mode`, `agent.
 **Setup, once per session, before the first write**, from the shared checkout. `<slug>`: lowercase, dash separated, three words at most.
 
 ```bash
-bash ~/.claude/scripts/worktree-setup.sh <slug>
+bash ~/.claude/scripts/worktree-setup.sh <slug> [base]
 ```
 
 It prints `SOLO <branch>`, `WORKTREE <path>`, or `STOP:` with the reason. Then call `EnterWorktree` with that `path` (this section authorizes that tool); outside Claude Code, `cd` there. A resumed session re-attaches; a new task in it needs `worktree-next.sh`. Inside, run one plain Bash command per call: the harness refuses what it cannot prove stays in the worktree.
@@ -104,7 +104,7 @@ Never commit these files. Before the first run, fork the single-writer handles (
 **Next task in a large session: a new session.** Above 150k tokens of context, stop at the End line and tell Fernando the next task starts in a new session (rule `fresh-session`). Under 150k, a second task is a new branch in the same worktree, never a second worktree; in `solo` mode, a new branch is the whole ritual:
 
 ```bash
-bash ~/.claude/scripts/worktree-next.sh <slug>
+bash ~/.claude/scripts/worktree-next.sh <slug> [base]
 ```
 
 **The guard, before the first write of every task, and after any compaction.** `WRONG TREE` means stop: do not edit, commit or switch the branch there. Files already changed there: `git stash -u`, run setup, `git stash pop` inside the worktree.
@@ -144,7 +144,7 @@ Load the spec, contract, relevant files, and concrete examples; leave noise out.
 
 ## Compaction: what the summary must keep
 
-Keep Fernando's words exact and condense your own reasoning to conclusions. Every compaction summary also keeps, verbatim for paths and names:
+Keep Fernando's words exact; condense your reasoning to conclusions. Every compaction summary also keeps, verbatim for paths and names:
 
 - Problems hit and resolved, options ruled out, decisions and explicit permissions from Fernando, and what remains open.
 - The current triage block (all five lines, worktree path, branch) and End line.
@@ -268,7 +268,7 @@ These rules replace the parts of the text above that do not fit this machine.
   - Agent tool, `subagent_type`, `model`: use Copilot's sub-agent tool (`task`). If it does not fit, do the work yourself in order.
   - Never use `/delegate` or the `&` prefix as a sub-agent. They send the work to the cloud coding agent, which commits your changes to a new branch and opens a pull request.
   - `isolation: "worktree"`: no flag exists here. Run `git worktree add` yourself for each parallel builder.
-  - EnterWorktree: run `bash ~/.claude/scripts/worktree-setup.sh <slug>` from the shared checkout, then `cd` into the `WORKTREE` path it prints. ExitWorktree: `cd` back. Use one plain command per call.
+  - EnterWorktree: run `bash ~/.claude/scripts/worktree-setup.sh <slug> [base]` from the shared checkout, then `cd` into the `WORKTREE` path it prints. ExitWorktree: `cd` back. Use one plain command per call.
   - Workflow tool: not available. Run the steps one by one.
   - Skill tool: Copilot loads a skill when its description matches. Name the skill in your prompt if it does not load. You can also read its `SKILL.md` file.
   - `context: fork`: not available. Start a fresh sub-agent with only the skill text and the arguments. If you cannot, say that the critic is not cold.

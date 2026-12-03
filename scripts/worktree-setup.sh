@@ -4,20 +4,18 @@ set -u
   || { echo "STOP: agent-config.sh is missing next to this script, run install.sh again"; exit 1; }
 SLUG=${1:-}
 case "$SLUG" in
-  ''|*[!a-z0-9-]*|-*|*-|*-*-*-*) echo "STOP: usage: worktree-setup.sh <slug> (lowercase letters, digits, dashes, three words at most)"; exit 1 ;;
+  ''|*[!a-z0-9-]*|-*|*-|*-*-*-*) echo "STOP: usage: worktree-setup.sh <slug> [base] (lowercase letters, digits, dashes, three words at most)"; exit 1 ;;
 esac
+[ $# -le 2 ] || { echo "STOP: usage: worktree-setup.sh <slug> [base]"; exit 1; }
 
 git fetch -q origin 2>/dev/null
 git remote set-head -a origin >/dev/null 2>&1
-BASE=$(git symbolic-ref -q --short refs/remotes/origin/HEAD)
-for c in origin/main origin/master main master; do
-  [ -n "$BASE" ] && break
-  git rev-parse -q --verify "$c" >/dev/null && BASE=$c
-done
-[ -n "$BASE" ] || { echo "STOP: cannot find a base branch"; exit 1; }
+BASE_ARG=${2:-}
+BASE=$(resolve_base "$BASE_ARG") || { echo "$BASE"; exit 1; }
+unused_base() { [ -z "$BASE_ARG" ] || echo "NOTE: $1 exists, base $BASE_ARG not used" >&2; }
 
 if [ "$(agent_cfg mode)" = solo ]; then
-  [ "$(git branch --show-current)" = "$SLUG" ] && { echo "SOLO $SLUG"; exit 0; }
+  [ "$(git branch --show-current)" = "$SLUG" ] && { unused_base "$SLUG"; echo "SOLO $SLUG"; exit 0; }
   git status --porcelain | grep -q . && { echo "STOP: commit or stash first"; exit 1; }
   git switch -qc "$SLUG" "$BASE" || exit 1
   echo "SOLO $SLUG"; exit 0
@@ -63,11 +61,11 @@ git config agent.branchPrefix "$OWNER"
 
 BRANCH="$OWNER/$SLUG-$SID"
 if registered "$WT"; then
-  echo "re-attaching to existing worktree"
+  unused_base "$BRANCH"; echo "re-attaching to existing worktree"
 elif git show-ref -q --verify "refs/heads/$BRANCH"; then
   HELD=$(git worktree list --porcelain | awk -v b="branch refs/heads/$BRANCH" '/^worktree /{w=substr($0,10)} $0==b{print w}')
   [ -z "$HELD" ] || { echo "STOP: $BRANCH is checked out at $HELD, which this setup cannot use; if its drive is not answering, remount it, or start this task under a new slug"; exit 1; }
-  echo "reusing branch $BRANCH"
+  unused_base "$BRANCH"; echo "reusing branch $BRANCH"
   git worktree add "$WT" "$BRANCH" || { echo "STOP: git worktree add $WT $BRANCH failed"; exit 1; }
 else
   git worktree add -b "$BRANCH" "$WT" "$BASE" || { echo "STOP: git worktree add $WT failed"; exit 1; }

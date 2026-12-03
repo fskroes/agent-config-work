@@ -4,17 +4,13 @@ set -u
   || { echo "STOP: agent-config.sh is missing next to this script, run install.sh again"; exit 1; }
 SLUG=${1:-}
 case "$SLUG" in
-  ''|*[!a-z0-9-]*|-*|*-|*-*-*-*) echo "STOP: usage: worktree-next.sh <slug> (lowercase letters, digits, dashes, three words at most)"; exit 1 ;;
+  ''|*[!a-z0-9-]*|-*|*-|*-*-*-*) echo "STOP: usage: worktree-next.sh <slug> [base] (lowercase letters, digits, dashes, three words at most)"; exit 1 ;;
 esac
+[ $# -le 2 ] || { echo "STOP: usage: worktree-next.sh <slug> [base]"; exit 1; }
 git status --porcelain | grep -q . && { echo "STOP: commit or stash first"; exit 1; }
 git fetch -q origin 2>/dev/null
 git remote set-head -a origin >/dev/null 2>&1
-BASE=$(git symbolic-ref -q --short refs/remotes/origin/HEAD)
-for c in origin/main origin/master main master; do
-  [ -n "$BASE" ] && break
-  git rev-parse -q --verify "$c" >/dev/null && BASE=$c
-done
-[ -n "$BASE" ] || { echo "STOP: cannot find a base branch"; exit 1; }
+BASE=$(resolve_base "${2:-}") || { echo "$BASE"; exit 1; }
 if [ "$(agent_cfg mode)" = solo ]; then
   NAME=$SLUG
 else
