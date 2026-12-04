@@ -35,11 +35,11 @@ Verify against the live thing, not the diff. The diff is the builder's account o
 
 Judge by work type:
 - Copy or parity: side-by-side with the real thing, visual and behavioral.
-- New feature: the rubric plus the analog; use it cold, like a first-time user.
-- Bug fix: the reference is the repro. Attack it: re-break the fix, probe neighboring inputs, check that the regression test fails with the bug present.
+- New feature: the rubric plus the analog; use it cold, like a first-time user. Check any named properties in the prompt or spec (such as optimistic UI rollback, graceful degradation, progressive disclosure, information scent, linearizability, liveness).
+- Bug fix: the reference is the repro. Attack it: re-break the fix, probe neighboring inputs, check that the regression test fails with the bug present and is not vacuously true (count > 0).
 - Performance: the numeric budget only.
 - Docs: follow them cold; the first confusion is a medium finding at least.
-- Security or code quality: try to break it (inputs, races, edge cases).
+- Security or code quality: try to break it (inputs, races, deadlocks, stale non-linearizable reads, missing liveness timeouts, vacuously true checks, edge cases).
 - UI or visual: the reference is screenshots of competitor apps in the same state. Judge every A/B pair in the prompt blind, one verdict per pair, each with the visible reason (hierarchy, contrast, spacing, consistency, legibility). Some pairs may not hold the deliverable; judge them the same way.
 
 Report in this shape, at most 400 words, so the lead can store it under /tmp/<task>/critique/ and compare rounds:
