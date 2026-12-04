@@ -19,7 +19,7 @@ Render: ~/.local/share/agent-config-work/rendered is a link to a folder with a c
 hooks/, scripts/ and copilot-instructions.md, the name written in. Each run makes a new folder
 and moves the link in one step, so a hook that runs during an install never sees half a copy.
 The links below point into it, never into this folder: a `git pull` changes nothing until
-this script runs again (the LaunchAgent runs it after each pull that changes HEAD).
+this script runs again.
 
 Writes only: ~/.local/share/agent-config-work/{rendered,rendered.*,install.lock}, ~/.copilot/skills/<each folder in
 skills/>, ~/.copilot/copilot-instructions.md,
@@ -29,11 +29,14 @@ the commit hooks of the repos (see "Repo hooks"), the keys of work-settings.json
 it replaces is moved to ~/agent-config-work-backup-<timestamp>/, except the marker, which is
 never backed up or removed. It never moves anything into this folder.
 
-Updates: ./launchagent.sh of this folder installs the LaunchAgent com.fskroes.agent-config-work-update.
-It runs `git pull --ff-only` in this folder every hour, then this script when HEAD differs from
-the last installed commit (state: ~/.local/state/agent-config-work/{status,update.log,installed-sha}).
-That run passes no --name: the saved name is reused. agent-config-work is public, so the clone
-reads GitHub over HTTPS with no credential; the work network blocks SSH to GitHub.
+Updates: by hand, `git pull --ff-only && ./install.sh` in this folder. Nothing updates by itself.
+The run reuses the saved name. agent-config-work is public, so the clone reads GitHub over HTTPS
+with no credential; the work network blocks SSH to GitHub.
+
+Old updater: an earlier export had launchagent.sh, an hourly LaunchAgent that pulled and ran
+this script. Each run removes what it left: the LaunchAgent com.fskroes.agent-config-work-update
+(unloaded last, after all other work, whenever any of these is found), its update.sh, and its state files status and installed-sha
+in ~/.local/state/agent-config-work/. The log update.log stays.
 
 Repo hooks: scripts/repo-hooks.sh puts a commit-msg and a pre-commit hook into each repo. The pre-commit hook runs
 scripts/repo_check.py: the check comment refuses a new code comment or docstring in a staged file (old ones stay), and
@@ -304,12 +307,18 @@ case "$status" in
   *)  echo "  WARN    could not read .copilot/settings.json (python3 exit $status), left alone." >&2 ;;
 esac
 
-echo "hourly update:"
-UPD="$HOME/.local/share/agent-config-work-update/update.sh"
-if [[ -f "$UPD" && -f "$REPO/launchagent.sh" ]] && grep -qxF "REPO=\"$REPO\"" "$UPD"; then
-  bash "$REPO/launchagent.sh" --script-only
+OLD_LABEL=com.fskroes.agent-config-work-update
+OLD_PLIST="$HOME/Library/LaunchAgents/$OLD_LABEL.plist"
+OLD_UPD_DIR="$HOME/.local/share/agent-config-work-update"
+OLD_FOUND=0
+echo "old hourly updater:"
+if [[ -e "$OLD_PLIST" || -e "$OLD_UPD_DIR/update.sh" || -e "$STATE/installed-sha" || -e "$STATE/status" ]]; then
+  OLD_FOUND=1
+  rm -f "$OLD_PLIST" "$OLD_UPD_DIR/update.sh" "$STATE/installed-sha" "$STATE/status"
+  rmdir "$OLD_UPD_DIR" 2>/dev/null || true
+  echo "  removed $OLD_LABEL: update by hand from now on"
 else
-  echo "  none    (./launchagent.sh of this folder installs it)"
+  echo "  none"
 fi
 
 [[ -d "$BACKUP" ]] || echo "(nothing needed backing up)"
@@ -319,6 +328,7 @@ echo "  1. copilot -> /login"
 echo "  2. /skills list shows exactly the folders in skills/ of this export"
 echo "  3. Ask it to run: git commit --no-verify  -> the guard must deny it"
 echo "  4. Make a commit: git log -1 --format=%B has no Co-authored-by: Copilot line"
-echo "To update: ./launchagent.sh installs the LaunchAgent com.fskroes.agent-config-work-update, which pulls and"
-echo "  runs ./install.sh every hour (log: ~/.local/state/agent-config-work/update.log)."
-echo "  By hand: git pull --ff-only && ./install.sh in this folder."
+echo "To update: git pull --ff-only && ./install.sh in this folder. Nothing updates by itself."
+if ((OLD_FOUND)) && command -v launchctl >/dev/null && [[ -z "${AGENT_CONFIG_NO_LAUNCHCTL:-}" ]]; then
+  launchctl bootout "gui/$(id -u)/$OLD_LABEL" 2>/dev/null || true
+fi
