@@ -38,9 +38,10 @@ You can outsource the typing. You cannot outsource the understanding. Before you
 
 This section gates the tests rule, the fan-out rule, and the self-rating rule. "Do the whole thing" means the whole thing the task actually needs. A full-protocol run on a typo is not thoroughness, it is waste.
 
-**Every task starts with a printed triage block, before any work.** One exception, and only one: the setup script in "Branching" runs first, because the triage block reports the branch it creates. Five lines:
+**Every task starts with a printed triage block, before any work.** One exception, and only one: the setup script in "Branching" runs first, because the triage block reports the branch it creates. Six lines:
 
 ```
+Intent: <the request in your own words>
 Size: small | medium | large, why
 Tests: local (which ones) | full suite, why
 Agents: solo | fan-out (how many, on what), why
@@ -48,9 +49,9 @@ Branch: <branch name> in <worktree path> (see "Branching")
 End: <where this task stops>, from the prompt, or the default
 ```
 
-This block is mandatory and verbose on purpose. Fernando reads it to see what mode was picked and to tune these rules over time. A wrong mode is only correctable if the choice is visible. Never skip it, never bury it mid-report. The Branch line is there so that with several sessions running at once, Fernando can tell at a glance which one is about to touch what. `guard.py` rule `triage` enforces it.
+This block is mandatory and verbose on purpose. Fernando reads it to see what mode was picked and to tune these rules over time. A wrong mode is only correctable if the choice is visible. With the Intent line, a wrong read costs one line, not a PR. Never skip it, never bury it mid-report. The Branch line is there so that with several sessions running at once, Fernando can tell at a glance which one is about to touch what. `guard.py` rule `triage` enforces it.
 
-Print it with `python3 ~/.claude/scripts/triage.py 'Size: ...' 'Tests: ...' 'Agents: ...' 'Branch: ...' 'End: ...'`, one argument per line: a block written only as reply text often goes to the thinking channel, where neither Fernando nor the guard sees it, and the command's output is always shown.
+Print it with `python3 ~/.claude/scripts/triage.py 'Intent: ...' 'Size: ...' 'Tests: ...' 'Agents: ...' 'Branch: ...' 'End: ...'`, one argument per line: a block written only as reply text often goes to the thinking channel, where neither Fernando nor the guard sees it, and the command's output is always shown.
 
 **The End line names the stop point.** A task with no stop point stops too early or runs past what Fernando wanted.
 
@@ -147,7 +148,7 @@ Load the spec, contract, relevant files, and concrete examples; leave noise out.
 Keep Fernando's words exact; condense your reasoning to conclusions. Every compaction summary also keeps, verbatim for paths and names:
 
 - Problems hit and resolved, options ruled out, decisions and explicit permissions from Fernando, and what remains open.
-- The current triage block (all five lines, worktree path, branch) and End line.
+- The current triage block, all six lines.
 - Commands and tests already run (pass/fail), open out-of-scope follow-ups, and background jobs in flight (name, status path, done criteria).
 - Protocol skills invoked (`large-task`, `background-job`, `verify-examples`).
 

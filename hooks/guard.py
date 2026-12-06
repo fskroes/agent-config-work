@@ -40,8 +40,9 @@ Rules (each one names the CLAUDE.md section it enforces):
   unbounded-test    swift test/build, xcodebuild build/test or a make test target that does not go
                     through ~/.claude/scripts/capped_run.py                   ("Tests and evals")
   triage            the main session changes a file (Edit, Write, MultiEdit, NotebookEdit) before it ever
-                    printed the triage block with ~/.claude/scripts/triage.py or as reply text; sub-agents
-                    are never gated                                           ("Task sizing")
+                    printed the triage block with ~/.claude/scripts/triage.py or as reply text; a block
+                    counts only with an Intent line that is not empty or a placeholder ("see prompt",
+                    "n/a", "same as request"); sub-agents are never gated     ("Task sizing")
   subagent-wait     a sub-agent Bash wait (until/while loop, sleep, wait, tail -f) in the foreground with a
                     timeout over 270 s (on Copilot: not mode async, initial_wait over 270). Sub-agent requests
                     use the 5 minute prompt cache, so a longer wait makes the next request write the whole
@@ -1925,24 +1926,57 @@ def check_bash(cmd, cwd):
 
 TRIAGE_SIZE = re.compile(r"^\W*Size:(?![^\n]*small\s*\|\s*medium\s*\|\s*large)\W*(small|medium|large)\b", re.I | re.M)
 TRIAGE_OTHER = re.compile(r"^\W*(Tests|Agents|Branch|End)\W*:", re.I | re.M)
+TRIAGE_INTENT = re.compile(r"^\W*Intent\W*:(.*)$", re.I | re.M)
+INTENT_MIN_WORDS = 3
+INTENT_PLACEHOLDER = re.compile(
+    r"<.*"
+    r"|(?:(?:same|identical) (?:as|to)|copy of|repeat of|see|refer to|per|as (?:in|per))(?: the)?"
+    r"(?: user['’]?s?| original| above)?"
+    r"(?: (?:request|prompt|ask|task|message|brief|issue|ticket|description|instructions?|above|title))?(?: above)?"
+    r"|as (?:asked|requested|above|stated|described|given|told|discussed)(?: (?:above|before|earlier))?"
+    r"|(?:the )?(?:user )?(?:request|prompt|task|ask) in (?:my|your|the agent['’]?s) own words.*", re.I)
+INTENT_RULE = ("Intent must say the request in your own words, one or two sentences, at least "
+               f"{INTENT_MIN_WORDS} words; an empty or placeholder Intent ('see prompt', 'n/a', 'same as request', "
+               "the template '<...>') is not an Intent")
 TRIAGE_DENIES = 2
 TRIAGE_POLLS = tuple(w * float(os.environ.get("GUARD_TRIAGE_WAIT") or 1) for w in (0.15, 0.15, 0.1))
 TRIAGE_CMD = "python3 ~/.claude/scripts/triage.py"
-TRIAGE_MSG = ("triage: no triage block was printed in this session before the first file change. Print it now, "
-              f"then retry this same call: {TRIAGE_CMD} 'Size: small|medium|large, why' 'Tests: which tests run, "
+TRIAGE_MSG = ("triage: no triage block with an Intent line was printed in this session before the first file change. "
+              f"Print it now, then retry this same call: {TRIAGE_CMD} 'Intent: <the request in your own words, one "
+              "or two sentences>' 'Size: small|medium|large, why' 'Tests: which tests run, "
               "and why' 'Agents: solo or fan-out, and why' 'Branch: <branch> in <worktree path>' "
-              "'End: <where the task stops>'. Rule: AGENTS.md 'Task sizing'.")
-TRIAGE_MSG_COPILOT = ("triage: no triage block was printed in this session before the first file change. Print it now "
-                      "as plain text in your reply, five lines, then retry this same call: Size: small|medium|large, "
+              f"'End: <where the task stops>'. {INTENT_RULE}. Rule: AGENTS.md 'Task sizing'.")
+TRIAGE_MSG_COPILOT = ("triage: no triage block with an Intent line was printed in this session before the first file "
+                      "change. Print it now as plain text in your reply, six lines, then retry this same call: Intent: "
+                      "<the request in your own words, one or two sentences> / Size: small|medium|large, "
                       "why / Tests: which tests run, and why / Agents: solo or fan-out, and why / Branch: <branch> in "
-                      "<worktree path> / End: <where the task stops>. Rule: AGENTS.md 'Task sizing'.")
+                      f"<worktree path> / End: <where the task stops>. {INTENT_RULE}. Rule: AGENTS.md 'Task sizing'.")
 
 
 TRIAGE_EXEMPT = re.compile(r"/claude-\d+/[^\n]*/scratchpad/|/\.claude/projects/[^/]+/memory/")
 
 
+def intent_ok(value):
+    words = re.sub(r"[`*_\"\s]+", " ", value).strip(" .:;,!-'").lower()
+    return len(words.split()) >= INTENT_MIN_WORDS and not INTENT_PLACEHOLDER.fullmatch(words)
+
+
+def triage_problems(text):
+    out = []
+    intents = TRIAGE_INTENT.findall(text)
+    if not intents:
+        out.append("no Intent line. " + INTENT_RULE)
+    elif not any(intent_ok(v) for v in intents):
+        out.append(INTENT_RULE)
+    if not TRIAGE_SIZE.search(text):
+        out.append("Size must say small, medium or large (the template 'small | medium | large' is not a size)")
+    if len({m.lower() for m in TRIAGE_OTHER.findall(text)}) < 3:
+        out.append("want at least three of the Tests, Agents, Branch and End lines")
+    return out
+
+
 def is_triage(text):
-    return bool(TRIAGE_SIZE.search(text)) and len({m.lower() for m in TRIAGE_OTHER.findall(text)}) >= 3
+    return not triage_problems(text)
 
 
 TRIAGE_HEAD = 8 << 20

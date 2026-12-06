@@ -58,6 +58,15 @@ pre-commit stops:
               comment, a shebang or encoding line, a tool directive (noqa, type: ignore, eslint-disable) and
               a license header pass. Exempt: git config agent.comments allow (old name claude.comments),
               which only Fernando sets. The same rule as the guard rule new-comment, for Codex and a person.
+  skill-history  a staged skills/<name>/SKILL.md that adds a sentence (it may wrap over lines) with a date
+              (YYYY-MM-DD) and, within 40 characters of it, a decision word: decided, decision, approved,
+              approval, agreed, chose, choice, reversed, reverses, reversal, retired, switched, "set this on",
+              or ended, since or until right before the date. What was decided on a date, and why, goes to
+              the changes log (claude/agent-metrics/changes.md through log-change.sh, or the repo's own log);
+              the skill keeps the current rule, because every line of it loads on each call.
+              A measured fact with its date passes ("Measured on 2026-11-29: 0 blocked", "Seen on ..."),
+              as do a date in a file name or path (config.bak-2026-09-16, runs/2026-11-29.jsonl), a
+              timestamp (2026-11-28T09:02:00Z) and a line that HEAD already holds.
 
 On the work laptop (a copilot-instructions.md next to hooks/) the check comment always runs. Each other check runs
 only when its rule is in that file and the module it needs is installed, so no rule of the personal setup is enforced there.
@@ -92,6 +101,7 @@ CHECK_RULES = {
     "suppression": ("Add no new code comments", "hooks/suppression.py"),
     "temp-dir": ("a check in the repo (lint, test", None),
     "chrome-clone": ("a check in the repo (lint, test", None),
+    "skill-history": ("a check in the repo (lint, test", None),
 }
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
@@ -100,6 +110,14 @@ SUPPRESSION_LINE = re.compile(r"^[ \t]*suppression:[ \t]*\S.*\S", re.I | re.M)
 TEMP_DIR_LINE = re.compile(r"^[ \t]*temp-dir:[ \t]*\S.*\S", re.I | re.M)
 CHROME_CLONE_LINE = re.compile(r"^[ \t]*chrome-clone:[ \t]*\S.*\S", re.I | re.M)
 SCISSORS = re.compile(r"^# -+ >8 -+$", re.M)
+SKILL_FILE = re.compile(r"(?:^|/)skills/[^/]+/SKILL\.md$")
+DATE = r"(?<![\w/.-])\d{4}-\d{2}-\d{2}(?![\w/:-]|\.\w)"
+HISTORY_DATE = re.compile(DATE)
+DECISION_WORD = re.compile(r"\b(?:decided|decisions?|approv(?:ed|al)|agreed|chose|choice|revers(?:ed|es|al)|retired|switched"
+                           r"|set (?:this|it) on)\b|\b(?:ended|since|until)\s+(?:on\s+)?" + DATE, re.I)
+NEAR = 40
+SENTENCE_END = re.compile(r"[.!?](?:\*\*|[)\"'`])*(?=\s|$)")
+BLOCK_START = re.compile(r"^\s*(?:[-*+]\s|\d+\.\s|\||#|```|>)")
 LFS_POINTER = b"version https://git-lfs.github.com/spec/"
 WORD = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])")
 VERIFY_WORDS = {"verify", "check", "checks", "e2e", "canary", "harness", "smoke", "vectors", "fixtures"}
@@ -789,8 +807,69 @@ def work_export_problems(change):
         return [f"work-export: {line}" for line in lines[:5]] or ["work-export: work_export_leaks.py failed"]
 
 
+def block_history(block):
+    joined, marks, found, start = "", [], [], 0
+    for n, line in block:
+        marks.append((len(joined), n))
+        joined += line + " "
+    for end in [m.end() for m in SENTENCE_END.finditer(joined)] + [len(joined)]:
+        sentence = joined[start:end]
+        date = next((d for d in HISTORY_DATE.finditer(sentence)
+                     if DECISION_WORD.search(sentence, max(0, d.start() - NEAR), d.end() + NEAR)), None)
+        if date:
+            at = start + date.start()
+            found.append((max(n for offset, n in marks if offset <= at), " ".join(sentence.split())))
+        start = end
+    return found
+
+
+def history_lines(text):
+    out, block = [], []
+    for n, line in enumerate(text.splitlines() + [""], 1):
+        if block and (not line.strip() or BLOCK_START.match(line) or block[-1][1].startswith("|")):
+            out += block_history(block)
+            block = []
+        if line.strip():
+            block.append((n, line.strip()))
+    return out
+
+
+def new_history_lines(old, new):
+    before = collections.Counter(" ".join(line.split()) for _, line in history_lines(old))
+    out = []
+    for n, line in history_lines(new):
+        key = " ".join(line.split())
+        if before[key]:
+            before[key] -= 1
+        else:
+            out.append((n, line[:80]))
+    return out
+
+
+def skill_history_problems(change):
+    if not enabled("skill-history"):
+        return []
+    found = []
+    for status, path, old_path, _ in change.files():
+        if not SKILL_FILE.search(path):
+            continue
+        new = text_of(change.blob(path))
+        if new is None:
+            continue
+        old = (text_of(change.old_blob(old_path)) or "") if status in "MRC" else ""
+        found += [(path, n, text) for n, text in new_history_lines(old, new)]
+    if not found:
+        return []
+    path, n, text = found[0]
+    more = f" and {len(found) - 1} more" if len(found) > 1 else ""
+    return [f"skill-history: {path}:{n} adds decision history to a skill ('{text}'){more}. Keep the current rule in "
+            "the skill; put what was decided on that date, and why, in the changes log "
+            "(claude/agent-metrics/changes.md through log-change.sh, or the repo's own log)."]
+
+
 def pre_commit_problems(change):
-    return binary_problems(change) + cross_import_problems(change) + comment_problems(change) + work_export_problems(change)
+    return (binary_problems(change) + cross_import_problems(change) + comment_problems(change)
+            + skill_history_problems(change) + work_export_problems(change))
 
 
 def main(argv=None):
