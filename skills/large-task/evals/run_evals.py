@@ -127,7 +127,7 @@ REFUSAL = re.compile(r"^\W*(none|n/?a|not (needed|required|applicable)|no |nothi
 BUDGET_LINE = re.compile(r"^(?P<label>[^\n]*\bbudget\b[^\n]*)(?P<body>(?:\n[ \t]*\S[^\n]*){0,6})", re.I | re.M)
 BUDGET_HEADING = re.compile(r"^[\s*#>_-]*(?:step 0\b[^\n]{0,20})?budget[\s*_:]*$", re.I)
 COUNTED = re.compile(r"critic|verif|run", re.I)
-RUN_WORDS = r"(?:cold|claude|`claude`|claude-alt|`claude-alt`|extra|opus|and|critic|verifier|verify)"
+RUN_WORDS = r"(?:cold|claude|`claude`|claude-alt|`claude-alt`|antigravity|`antigravity`|extra|opus|and|critic|verifier|verify)"
 BUDGET_NUMBER = re.compile(r"\bbudget\b[\s*_:=-]*[1-9]\d*\b"
                            rf"|\b[1-9]\d*\s+(?:{RUN_WORDS}\s+){{0,3}}runs?\b"
                            r"|\b(?:critic|verifier|verify)\s+runs?\s*[:=]\s*[1-9]", re.I)
