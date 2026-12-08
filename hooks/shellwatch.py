@@ -9,12 +9,13 @@ import lazyre
 
 CHILD_BUDGET = 2.2
 PARENT_BUDGET = 5.5
+INPROCESS_BUDGET = 8
 BIG_COMMAND = 1 << 20
 RECURSION = 5000
 
 SENSITIVE = lazyre.compile(
     r"(?<![a-z0-9_])(?:git|gh|rm|rsync|cp|mv|sudo|doas|kubectl|ssh|scp|security|wrangler|fly|flyctl|vercel|npx|pnpx|bunx|"
-    r"mini|eval|source|xargs|find)(?![a-z0-9_])|\.env|\.secret|secrets\.env|claude-secret|keychain|selfmerge|self-merge|"
+    r"mini|eval|source|xargs|find|make|swift|xcodebuild)(?![a-z0-9_])|\.env|\.secret|secrets\.env|claude-secret|keychain|selfmerge|self-merge|"
     r"no-verify|--force|-rf|\$|`|push|merge|commit|checkout|switch|config|reset|clean|alias|trap|base64|printf|\\x[0-9a-f]|\\[0-7]{3}|<<|bash|zsh|dash|ksh|(?<![a-z0-9_])sh(?![a-z0-9_])")
 DROP = {ord(c): None for c in "'\"\\\x00 \t\n\r"}
 KEEP = {ord(c): None for c in "'\"\x00"}
@@ -159,11 +160,19 @@ def run(g, cmd, cwd):
 
 
 def in_process(g, cmd, cwd):
+    def expired(signum, frame):
+        raise TimeoutError("in-process check ran past its budget")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(INPROCESS_BUDGET)
     try:
         legacy = g.check_bash(cmd, cwd)
         new, partial = deep(g, cmd, cwd)
     except Exception:
         return scan_decision(g, cmd, "an internal error")
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
     r = strongest(legacy, new)
     if partial and (r is None or r["hookSpecificOutput"]["permissionDecision"] != "deny"):
         r = strongest(r, scan_decision(g, cmd, "part of it is beyond the parser"))

@@ -270,6 +270,48 @@ class FailClosed(unittest.TestCase):
     def test_unterminated_quote_still_denied(self):
         self.assertIn("force-push", self.run_guard("git push --force origin 'unterminated"))
 
+    def test_in_process_fallback_asks_when_it_overruns(self):
+        import shellwatch
+        original = guard.check_bash
+        guard.check_bash = lambda cmd, cwd: __import__("time").sleep(30)
+        shellwatch.INPROCESS_BUDGET = 1
+        try:
+            r = shellwatch.in_process(guard, "make test", os.getcwd())
+        finally:
+            guard.check_bash = original
+            shellwatch.INPROCESS_BUDGET = 8
+        self.assertEqual(r["hookSpecificOutput"]["permissionDecision"], "ask")
+
+    def test_scan_knows_the_unbounded_test_words(self):
+        import shellwatch
+        for word in ("make test", "swift test", "xcodebuild build"):
+            with self.subTest(word=word):
+                self.assertIsNotNone(shellwatch.scan(word))
+
+
+class HookRegistration(unittest.TestCase):
+    def run_registered(self, home):
+        import json
+        with open(os.path.join(HOOKS, "guard.json")) as f:
+            line = json.load(f)["hooks"]["PreToolUse"][0]["bash"]
+        payload = json.dumps({"tool_name": "bash", "tool_input": {"command": "git status"}}).encode()
+        return subprocess.run(["sh", "-c", line], input=payload, capture_output=True,
+                              env=dict(os.environ, HOME=home), timeout=30)
+
+    def test_crash_fallback_asks_in_the_hook_format(self):
+        import json
+        proc = self.run_registered(tempfile.mkdtemp(prefix="guard-unit-home-"))
+        out = json.loads(proc.stdout.decode())
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertIn("fail-closed", out["permissionDecisionReason"])
+
+    def test_working_hook_prints_no_fallback(self):
+        home = tempfile.mkdtemp(prefix="guard-unit-home-")
+        os.makedirs(os.path.join(home, ".copilot"))
+        os.symlink(os.path.abspath(HOOKS), os.path.join(home, ".copilot", "hooks"))
+        proc = self.run_registered(home)
+        self.assertEqual(proc.stdout.decode().strip(), "")
+
 
 class AwkMachine(unittest.TestCase):
     EXPECTED = [
