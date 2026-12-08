@@ -195,27 +195,67 @@ def split_words(text):
         return text.split()
 
 
-def resolve_git(argv, env, aliases, depth=0):
+def cfg_unquote(v):
+    out, quoted, i = [], False, 0
+    while i < len(v):
+        c = v[i]
+        if c == "\\" and i + 1 < len(v):
+            out.append({"n": "\n", "t": "\t", "b": "\b"}.get(v[i + 1], v[i + 1]))
+            i += 2
+            continue
+        if c == '"':
+            quoted = not quoted
+        elif not quoted and c in ";#":
+            break
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out).strip()
+
+
+def readings(exp):
+    seen, out = set(), []
+    for r in (exp, exp.strip().strip('"'), exp.strip().strip("\"'"), cfg_unquote(exp)):
+        if r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def resolve_git_all(argv, env, aliases, depth=0):
     sub, rest, cfg, cdir = split_git(argv, env)
     if sub is None:
-        return None
+        return []
     al = dict(aliases)
     for k, v in {**env_cfg(env), **cfg}.items():
         if k.startswith("alias."):
             al[k[6:]] = v
     low = sub.lower()
     if sub in opt_tables() or sub in KNOWN_SUBS:
-        return {"sub": sub, "args": rest, "cdir": cdir, "cfg": cfg}
+        return [{"sub": sub, "args": rest, "cdir": cdir, "cfg": cfg}]
     if low in al and depth < 6:
-        exp = al[low]
-        if exp.startswith("!"):
-            return {"sub": "!shell", "args": [exp[1:]] + rest, "cdir": cdir, "cfg": cfg}
-        inner = resolve_git(split_words(exp) + rest, env, al, depth + 1)
-        if inner:
-            inner["cdir"] = cdir + inner["cdir"]
-            inner["cfg"] = {**cfg, **inner["cfg"]}
-        return inner
-    return {"sub": sub, "args": rest, "cdir": cdir, "cfg": cfg}
+        out, seen = [], set()
+        for exp in readings(al[low]):
+            if exp.startswith("!"):
+                found = [{"sub": "!shell", "args": [exp[1:]] + rest, "cdir": cdir, "cfg": cfg}]
+            else:
+                found = []
+                for inner in resolve_git_all(split_words(exp) + rest, env, al, depth + 1):
+                    inner["cdir"] = cdir + inner["cdir"]
+                    inner["cfg"] = {**cfg, **inner["cfg"]}
+                    found.append(inner)
+            for f in found:
+                k = (f["sub"], tuple(f["args"]), tuple(f["cdir"]), tuple(sorted(f["cfg"].items())))
+                if k not in seen:
+                    seen.add(k)
+                    out.append(f)
+        return out
+    return [{"sub": sub, "args": rest, "cdir": cdir, "cfg": cfg}]
+
+
+def resolve_git(argv, env, aliases, depth=0):
+    found = resolve_git_all(argv, env, aliases, depth)
+    return found[0] if found else None
 
 
 def refspec_dest(spec):
@@ -315,7 +355,7 @@ class Rules:
                     continue
                 m = re.match(r"\s*([\w-]+)\s*=\s*(.*?)\s*$", line)
                 if m and section == "alias":
-                    self.git_alias[m.group(1).lower()] = m.group(2).strip("\"'")
+                    self.git_alias[m.group(1).lower()] = m.group(2)
         elif path.endswith(("/gh/config.yml", "/gh/config.yaml")):
             block = False
             for line in content.split("\n"):
@@ -366,14 +406,30 @@ class Rules:
 
     def empty_var_path(self, name, call):
         for a, ev in zip(call.argv, call.ev):
+            if a.startswith(OPAQUE) and a[1:2] == "/" and OPAQUE not in a[1:]:
+                n = flat_path(a[1:])
+                if n.strip("/").split("/")[0] in PROTECTED_TOP:
+                    self.hit("empty-var-path", "ask", "%s %s: this path is a folder at / (an empty substitution can build it); confirm it" % (name, a[1:]))
+                    return
             if not a.startswith("/"):
                 continue
+            if OPAQUE in a and self.opaque_tail_path(a):
+                self.hit("empty-var-path", "ask", "%s %s: this path is a folder at / (a substitution builds the end of it); confirm it" % (name, a.replace(OPAQUE, "?")))
+                return
             n = flat_path(a)
             top = n.strip("/").split("/")[0]
             if top in PROTECTED_TOP or top == "":
-                if ev or self.ev_derived(a, n) or self.system_path(a, n):
+                if n == "/" or ev or self.ev_derived(a, n) or self.system_path(a, n):
                     self.hit("empty-var-path", "ask", "%s %s: this path is a folder at / (an empty variable can build it); confirm it" % (name, a))
                     return
+
+    def opaque_tail_path(self, a):
+        head = a[:a.index(OPAQUE)]
+        parts = head.split("/")
+        if len(parts) < 3 or parts[1] not in PROTECTED_TOP:
+            return False
+        m = flat_path(head) + "/"
+        return not (m.startswith(SAFE_PREFIXES) or m.startswith(self.home + "/"))
 
     def system_path(self, a, n):
         m = n + "/" if a.endswith("/") and not n.endswith("/") else n
@@ -388,9 +444,11 @@ class Rules:
         return False
 
     def check_git(self, call, argv):
-        r = resolve_git(argv, call.env, self.git_alias)
-        if r is None:
-            return
+        for r in resolve_git_all(argv, call.env, self.git_alias):
+            self.check_git_one(call, r)
+
+    def check_git_one(self, call, r):
+        argv = call.argv
         sub, args, cdir, cfg = r["sub"], r["args"], r["cdir"], r["cfg"]
         if sub == "!shell":
             self.follow.append((args[0] + ' "$@"', args[1:], call, cfg_env(call.env, cfg)))
@@ -548,12 +606,16 @@ class Rules:
     def gh_resolve(self, argv, depth=0):
         pos = [a for a in argv if not a.startswith("-")]
         if pos and pos[0] in self.gh_alias and pos[0] not in GH_BUILTINS and depth < 6:
-            exp = self.gh_alias[pos[0]]
             i = argv.index(pos[0])
-            if exp.startswith("!"):
-                return ["!shell", exp[1:]] + argv[i + 1:]
-            return self.gh_resolve(split_words(exp) + argv[i + 1:], depth + 1)
-        return argv
+            out = []
+            for exp in readings(self.gh_alias[pos[0]]):
+                if exp.startswith("!"):
+                    found = [["!shell", exp[1:]] + argv[i + 1:]]
+                else:
+                    found = self.gh_resolve(split_words(exp) + argv[i + 1:], depth + 1)
+                out.extend(f for f in found if f not in out)
+            return out
+        return [argv]
 
     def gh_texts(self, args, call):
         texts, files = [], []
@@ -582,9 +644,12 @@ class Rules:
         return texts
 
     def check_gh(self, call, argv):
-        argv2 = self.gh_resolve(argv)
+        for argv2 in self.gh_resolve(argv):
+            self.check_gh_one(call, argv2)
+
+    def check_gh_one(self, call, argv2):
         if argv2 and argv2[0] == "!shell":
-            self.follow.append((argv2[1], argv2[2:], call, {}))
+            self.follow.append((argv2[1] + ' "$@"', argv2[2:], call, {}))
             return
         pos = [a for a in argv2 if not a.startswith("-")]
         if len(pos) >= 4 and pos[0] == "alias" and pos[1] == "set":

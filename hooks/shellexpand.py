@@ -13,6 +13,10 @@ class ArithUnknown(ValueError):
     pass
 
 
+class ExpandError(Exception):
+    pass
+
+
 class Abort(Exception):
     pass
 
@@ -82,6 +86,7 @@ class St:
         self.cwdov = False
         self.pos = []
         self.arg0 = "bash"
+        self.dialect = "bash"
         self.files = {}
         self.dirs = set()
         self.status = True
@@ -91,6 +96,7 @@ class St:
         self.frames = []
         self.fds = {}
         self.ifds = {}
+        self.pvbuf = ("",)
 
     def fork(self):
         n = St.__new__(St)
@@ -113,6 +119,7 @@ class St:
         n.cwdx, n.cwdov = self.cwdx, self.cwdov
         n.pos = list(self.pos)
         n.arg0 = self.arg0
+        n.dialect = self.dialect
         n.files = dict(self.files)
         n.dirs = set(self.dirs)
         n.status = self.status
@@ -122,6 +129,7 @@ class St:
         n.frames = list(self.frames)
         n.fds = dict(self.fds)
         n.ifds = dict(self.ifds)
+        n.pvbuf = self.pvbuf
         return n
 
     def merge(self, forks):
@@ -172,6 +180,7 @@ class St:
         self.pos = list(pos)
         self.cwdx = tuple(pairs[1:MAXCWD])
         self.cwdov = self.cwdov or len(pairs) > MAXCWD or any(f.cwdov for f in forks)
+        self.pvbuf = tuple(dict.fromkeys(a for p in [self] + forks for a in p.pvbuf))[:MAXALT]
         parts = [self] + forks
         self.roany = set().union(*(p.roany | p.ro for p in parts))
         self.ro = set.intersection(*(p.ro for p in parts))
@@ -303,7 +312,7 @@ class Arith:
         while i < n:
             m = self.TOK.match(text, i)
             if not m:
-                raise ValueError("arith")
+                raise (ArithUnknown if text[i:].lstrip()[:1] in ("[", "]", '"', "'", "\\", "") else ValueError)("arith")
             if m.group(1) is not None:
                 self.toks.append(("n", self.num(m.group(1))))
             elif m.group(2) is not None:
@@ -393,9 +402,9 @@ class Arith:
         if op in ("/", "%") and b == 0:
             raise ValueError("div0")
         if op == "**" and (b < 0 or b > 64):
-            raise ValueError("pow")
+            raise ArithUnknown("pow")
         if op in ("<<", ">>") and (b < 0 or b > 64):
-            raise ValueError("shift")
+            raise ArithUnknown("shift")
         return {"+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b, "/": lambda: int(a / b) if abs(a) < 2 ** 52 else a // b,
                 "%": lambda: a - b * int(a / b), "**": lambda: a ** b, "<<": lambda: a << b, ">>": lambda: a >> b,
                 "&": lambda: a & b, "|": lambda: a | b, "^": lambda: a ^ b, "&&": lambda: int(bool(a) and bool(b)),

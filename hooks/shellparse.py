@@ -25,6 +25,10 @@ class Deadline(Exception):
     pass
 
 
+def clock():
+    return time.process_time()
+
+
 class Heredoc:
     __slots__ = ("delim", "quoted", "strip", "body", "parts")
 
@@ -125,7 +129,7 @@ class Parser:
 
     def tick(self):
         self.ticks += 1
-        if self.deadline is not None and self.ticks & 255 == 0 and time.monotonic() > self.deadline:
+        if self.deadline is not None and self.ticks & 255 == 0 and clock() > self.deadline:
             raise Deadline()
 
     def sub(self, text):
@@ -299,6 +303,9 @@ class Parser:
             t = self.peek()
             if t[0] == "o" and t[1] in (";", "&"):
                 self.take()
+            elif t[0] not in ("nl", "eof") and not (t[0] == "o" and t[1] in stop_ops) \
+                    and not (t[0] == "w" and self.plain(t) in stop_words):
+                raise ParseError("unexpected %r" % (t[:2],))
         return nodes
 
     def parse_andor(self):

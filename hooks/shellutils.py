@@ -1,3 +1,4 @@
+import os
 import posixpath
 import re
 
@@ -179,8 +180,14 @@ def parse_sed(script, ere):
                 j += 1
             if len(segs) < 2:
                 return None
-            flags = ""
+            flags, wfile = "", None
             while j < n and script[j] not in ";\n}":
+                if script[j] == "w":
+                    e = script.find("\n", j)
+                    e = n if e < 0 else e
+                    wfile = script[j + 1:e].strip()
+                    j = e
+                    break
                 flags += script[j]
                 j += 1
             i = j
@@ -192,7 +199,7 @@ def parse_sed(script, ere):
             except re.error:
                 return None
             nth = re.search(r"\d+", flags)
-            cmds.append((addr, "s", rx, sed_repl(segs[1]), "g" in flags, "p" in flags, int(nth.group(0)) if nth else 0))
+            cmds.append((addr, "s", rx, sed_repl(segs[1]), "g" in flags, "p" in flags or wfile == "/dev/stdout", int(nth.group(0)) if nth else 0, None if wfile == "/dev/stdout" else wfile))
         elif c == "y":
             if i >= n:
                 return None
@@ -209,6 +216,14 @@ def parse_sed(script, ere):
             cmds.append((addr, "y", dict(zip(a, b))))
         elif c in "dpq=":
             cmds.append((addr, c))
+        elif c == "w":
+            e = script.find("\n", i)
+            e = n if e < 0 else e
+            target = script[i:e].strip()
+            if not target:
+                return None
+            cmds.append((addr, "p") if target == "/dev/stdout" else (addr, "w", target))
+            i = e
         elif c in "aic":
             while i < n and script[i] in " \t":
                 i += 1
@@ -240,7 +255,7 @@ def parse_sed(script, ere):
     return cmds
 
 
-def sed_run(cmds, text, quiet):
+def sed_run(cmds, text, quiet, writes=None):
     lines = text.split("\n")
     trailing = text.endswith("\n")
     if trailing:
@@ -273,6 +288,7 @@ def sed_run(cmds, text, quiet):
                     if nth and cnt[0] != nth:
                         return m.group(0)
                     return apply_repl(repl, m)
+                hit = rx.search(line) is not None
                 if nth and not glob:
                     new = rx.sub(sub, line)
                 elif glob or nth:
@@ -281,7 +297,12 @@ def sed_run(cmds, text, quiet):
                     new = rx.sub(lambda m: apply_repl(repl, m), line, count=1)
                 if pr and new != line:
                     printed.append(new)
+                if writes is not None and len(cmd) > 7 and cmd[7] and hit:
+                    writes.append((cmd[7], new))
                 line = new
+            elif k == "w":
+                if writes is not None:
+                    writes.append((cmd[2], line))
             elif k == "y":
                 line = "".join(cmd[2].get(c, c) for c in line)
             elif k == "d":
@@ -348,28 +369,46 @@ def sed_util(args, stdin, ip, st):
     cmds = parse_sed("\n".join(scripts), ere)
     if cmds is None:
         return None
+    dests = sorted({c[7] for c in cmds if c[1] == "s" and len(c) > 7 and c[7]} | {c[2] for c in cmds if c[1] == "w"})
+    writes = []
+    known = True
+
+    def flush():
+        if not known:
+            return
+        for dest in dests:
+            ip.write_file(dest, "".join(t + "\n" for d, t in writes if d == dest), False, st)
+
     if files:
         if inplace:
             for f in files:
                 data = ip.read_file(f, st)
                 if data is not None:
-                    ip.write_file(f, sed_run(cmds, data, quiet) if OPAQUE not in data else OPAQUE, False, st)
+                    ip.write_file(f, sed_run(cmds, data, quiet, writes) if OPAQUE not in data else OPAQUE, False, st)
+                known = known and data is not None and OPAQUE not in data
+            flush()
             return ""
         outs = []
         for f in files:
             data = ip.read_file(f, st)
             if data is None:
+                known = False
                 continue
-            outs.append(OPAQUE if OPAQUE in data else sed_run(cmds, data, quiet))
+            if OPAQUE in data:
+                known = False
+            outs.append(OPAQUE if OPAQUE in data else sed_run(cmds, data, quiet, writes))
+        flush()
         return "".join(outs)
     data = stdin if stdin is not None else ""
     if OPAQUE in data:
         return OPAQUE
-    return sed_run(cmds, data, quiet)
+    out = sed_run(cmds, data, quiet, writes)
+    flush()
+    return out
 
 
 def grep_util(args, stdin, ip, st):
-    flags, pats, files = set(), [], []
+    flags, pats, files, limit = set(), [], [], None
     i = 0
     while i < len(args):
         a = args[i]
@@ -383,7 +422,10 @@ def grep_util(args, stdin, ip, st):
         if a == "-e" and i + 1 < len(args):
             pats.append(args[i + 1])
             i += 1
-        elif a.startswith("-") and len(a) > 1 and not a.startswith("--") and set(a[1:]) <= set("vioEFcqwxhnsF"):
+        elif a == "-m" and i + 1 < len(args) and args[i + 1].isdigit():
+            limit = int(args[i + 1])
+            i += 1
+        elif a.startswith("-") and len(a) > 1 and not a.startswith("--") and set(a[1:]) <= set("vioEFcqwxhnsHlL"):
             flags.update(a[1:])
         elif a.startswith("-"):
             return None
@@ -392,39 +434,56 @@ def grep_util(args, stdin, ip, st):
         else:
             files.append(a)
         i += 1
-    if not pats or "n" in flags or "w" in flags or "x" in flags:
+    if not pats:
         return None
     try:
-        rxs = [re.compile(re.escape(p) if "F" in flags else bre_to_re(p, "E" in flags), re.I if "i" in flags else 0) for p in pats]
+        rxs = []
+        for p in pats:
+            body = re.escape(p) if "F" in flags else bre_to_re(p, "E" in flags)
+            if "x" in flags:
+                body = "^(?:" + body + ")$"
+            elif "w" in flags:
+                body = r"(?<![A-Za-z0-9_])(?:" + body + r")(?![A-Za-z0-9_])"
+            rxs.append(re.compile(body, re.I if "i" in flags else 0))
     except re.error:
         return None
     if files:
-        texts = []
+        sources = []
         for f in files:
-            d = ip.read_file(f, st)
+            d = "" if f == "/dev/null" else ip.read_file(f, st)
             if d is not None:
-                texts.append(d)
-        if len(files) > 1:
-            return None
-        data = "".join(texts)
+                sources.append((f, d))
     else:
-        data = stdin if stdin is not None else ""
-    if OPAQUE in data:
-        return OPAQUE
-    out, count = [], 0
-    for line in data.split("\n")[:-1] if data.endswith("\n") else data.split("\n"):
-        hit = any(r.search(line) for r in rxs)
-        if hit != ("v" in flags):
+        sources = [("(standard input)", stdin if stdin is not None else "")]
+    prefix = "H" in flags or (len(files) > 1 and "h" not in flags)
+    out = []
+    for name, data in sources:
+        if OPAQUE in data:
+            return OPAQUE
+        count = 0
+        lines = data.split("\n")[:-1] if data.endswith("\n") else data.split("\n")
+        for no, line in enumerate(lines, 1):
+            if limit is not None and count >= limit:
+                break
+            if any(r.search(line) for r in rxs) == ("v" in flags):
+                continue
             count += 1
+            if "q" in flags or "l" in flags or "L" in flags or "c" in flags:
+                continue
+            head = (name + ":" if prefix else "") + ("%d:" % no if "n" in flags else "")
             if "o" in flags and "v" not in flags:
                 for r in rxs:
-                    out.extend(m.group(0) for m in r.finditer(line) if m.group(0))
+                    out.extend(head + m.group(0) for m in r.finditer(line) if m.group(0))
             else:
-                out.append(line)
+                out.append(head + line)
+        if "l" in flags and count:
+            out.append(name)
+        elif "L" in flags and not count:
+            out.append(name)
+        elif "c" in flags and "q" not in flags and "l" not in flags and "L" not in flags:
+            out.append((name + ":" if prefix else "") + "%d" % count)
     if "q" in flags:
         return ""
-    if "c" in flags:
-        return "%d\n" % count
     return "".join(x + "\n" for x in out)
 
 
@@ -526,6 +585,12 @@ def head_tail(name, args, stdin, ip, st):
     return "".join(ls[k - 1:]) if plus else ("".join(ls[-k:]) if k else "")
 
 
+def read_inputs(files, stdin, ip, st):
+    if not files:
+        return stdin or ""
+    return "".join((stdin or "") if f == "-" else (ip.read_file(f, st) or "") for f in files)
+
+
 def sort_util(args, stdin, ip, st):
     rev, uniq, num, fold, files = False, False, False, False, []
     for a in args:
@@ -535,7 +600,7 @@ def sort_util(args, stdin, ip, st):
             return None
         else:
             files.append(a)
-    data = "".join(ip.read_file(f, st) or "" for f in files) if files else (stdin or "")
+    data = read_inputs(files, stdin, ip, st)
     if OPAQUE in data:
         return OPAQUE
     ls = lines_of(data)
@@ -557,13 +622,15 @@ def sort_util(args, stdin, ip, st):
 
 
 def uniq_util(args, stdin, ip, st):
-    count = False
+    count, files = False, []
     for a in args:
         if a == "-c":
             count = True
-        elif a.startswith("-"):
+        elif a.startswith("-") and len(a) > 1:
             return None
-    data = stdin or ""
+        else:
+            files.append(a)
+    data = read_inputs(files[:1], stdin, ip, st)
     if OPAQUE in data:
         return OPAQUE
     out, prev, n = [], None, 0
@@ -579,18 +646,36 @@ def uniq_util(args, stdin, ip, st):
     return "".join(("%4d %s\n" % (c, x)) if count else x + "\n" for c, x in out)
 
 
+def wc_counts(data, flags):
+    data = data.replace(OPAQUE, "x")
+    raw = len(data.encode("utf-8", "surrogateescape"))
+    lines = data.split("\n")
+    vals = {"l": data.count("\n"), "w": len(data.split()), "c": raw, "m": len(data), "L": max(map(len, lines))}
+    keep = [f for f in "lwc" if f in flags]
+    if "c" not in flags and "m" in flags:
+        keep.append("m")
+    if "L" in flags:
+        keep.append("L")
+    if not keep:
+        keep = ["l", "w", "c"]
+    return vals, keep
+
+
 def wc_util(args, stdin, ip, st):
-    data = stdin or ""
     files = [a for a in args if not a.startswith("-")]
-    if files:
-        data = "".join(ip.read_file(f, st) or "" for f in files)
     flags = "".join(a[1:] for a in args if a.startswith("-"))
-    if OPAQUE in data:
-        data = data.replace(OPAQUE, "x")
-    vals = {"l": data.count("\n"), "w": len(data.split()), "c": len(data.encode("utf-8", "surrogateescape")), "m": len(data)}
-    if not flags:
-        return "%8d%8d%8d\n" % (vals["l"], vals["w"], vals["c"])
-    return " ".join("%7d" % vals[f] for f in "lwcm" if f in flags) + "\n"
+    if not files:
+        vals, keep = wc_counts(stdin or "", flags)
+        return "".join("%8d" % vals[f] for f in keep) + "\n"
+    out, total = [], {}
+    for f in files:
+        vals, keep = wc_counts(ip.read_file(f, st) or "", flags)
+        for k in keep:
+            total[k] = total.get(k, 0) + vals[k]
+        out.append("".join("%8d" % vals[k] for k in keep) + " " + f + "\n")
+    if len(files) > 1:
+        out.append("".join("%8d" % total[k] for k in keep) + " total\n")
+    return "".join(out)
 
 
 def expr_util(args, stdin, ip, st):
@@ -635,7 +720,7 @@ def base64_util(args, stdin, ip, st):
                 continue
         else:
             files.append(a)
-    data = "".join(ip.read_file(f, st) or "" for f in files) if files else (stdin or "")
+    data = read_inputs(files, stdin, ip, st)
     if OPAQUE in data:
         return OPAQUE
     if decode:
@@ -662,7 +747,7 @@ def xxd_util(args, stdin, ip, st):
             return None
         else:
             files.append(a)
-    data = "".join(ip.read_file(f, st) or "" for f in files) if files else (stdin or "")
+    data = read_inputs(files, stdin, ip, st)
     if OPAQUE in data:
         return OPAQUE
     if rev and plain:
@@ -730,7 +815,7 @@ def awk_util(args, stdin, ip, st):
     sep, prog, files, assigns = shellawk.parse_args(args, lambda f: ip.read_file(f, st) or "")
     if prog is None:
         return None
-    data = "".join(ip.read_file(f, st) or "" for f in files) if files else (stdin or "")
+    data = read_inputs(files, stdin, ip, st)
     if OPAQUE in data:
         return OPAQUE
     mini = shellawk.run(prog, sep, assigns, data)
@@ -799,15 +884,15 @@ def util(name, args, stdin, ip, st):
         return cut_util(args, stdin, ip, st)
     if name == "basename":
         a = [x for x in args if x != "--"]
-        if not a:
-            return None
-        base = posixpath.basename(a[0].rstrip("/")) or "/"
+        if not a or len(a) > 2:
+            return ""
+        base = posixpath.basename(a[0].rstrip("/")) or ("/" if a[0] else "")
         if len(a) > 1 and base.endswith(a[1]) and base != a[1]:
             base = base[:-len(a[1])]
         return base + "\n"
     if name == "dirname":
         a = [x for x in args if x != "--"]
-        return (posixpath.dirname(a[0].rstrip("/")) or ("/" if a[0].startswith("/") else ".")) + "\n" if a else None
+        return (posixpath.dirname(a[0].rstrip("/")) or ("/" if a[0].startswith("/") else ".")) + "\n" if a else ""
     if name == "pwd":
         return st.cwd + "\n"
     if name == "sed":
@@ -838,7 +923,18 @@ def util(name, args, stdin, ip, st):
         return ip.listing(args, st)
     if name in ("realpath", "readlink"):
         files = [a for a in args if not a.startswith("-")]
-        return "".join(norm_path(st.cwd, f) + "\n" for f in files)
+        if name == "readlink" and not any(a in ("-f", "-e", "-m") for a in args):
+            try:
+                return "".join(os.readlink(norm_path(st.cwd, f)) + "\n" for f in files if os.path.islink(norm_path(st.cwd, f)))
+            except OSError:
+                return OPAQUE
+        out = []
+        for f in files:
+            p = norm_path(st.cwd, f)
+            if not ip.exists(p):
+                return OPAQUE
+            out.append(p + "\n")
+        return "".join(out)
     if name in ("which", "type"):
         files = [a for a in args if not a.startswith("-")]
         return "".join("/usr/bin/%s\n" % f for f in files)

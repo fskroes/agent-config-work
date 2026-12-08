@@ -60,6 +60,17 @@ def parse_args(args, read_file):
     return sep, prog, files, assigns
 
 
+def reads_input(prog):
+    if prog is None or OPAQUE in prog:
+        return False
+    try:
+        import shellawkvm
+        p = shellawkvm.Parser(prog).program()
+    except Exception:
+        return False
+    return bool(p.rules or p.end) or "getline" in prog
+
+
 def run(prog, sep, assigns, data, environ=None):
     if prog is None or OPAQUE in prog or len(prog) > 20000:
         return None

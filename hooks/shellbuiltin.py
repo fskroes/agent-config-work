@@ -1,3 +1,4 @@
+import os
 import posixpath
 import re
 import shlex
@@ -34,6 +35,43 @@ MARK = lazyre.compile("\x01(\\d+)\x01")
 PIPE = lazyre.compile(r"\|&|(?<!\|)\|(?!\|)")
 SYSTEM = lazyre.compile(r"\bsystem\s*\(")
 ESC = {"n": "\n", "t": "\t", "\\": "\\", '"': '"', "/": "/", "r": "\r"}
+
+
+def read_split(line, ifs, n):
+    if not ifs:
+        return [line] + [""] * (n - 1)
+    ws = "".join(c for c in ifs if c in " \t\n")
+    nws = "".join(c for c in ifs if c not in " \t\n")
+    i, out = 0, []
+    for k in range(n):
+        while i < len(line) and line[i] in ws:
+            i += 1
+        last = k == n - 1
+        if i >= len(line):
+            out.append("")
+            continue
+        j = i
+        while j < len(line) and line[j] not in ifs:
+            j += 1
+        m = j
+        if m < len(line):
+            if line[m] in ws:
+                while m < len(line) and line[m] in ws:
+                    m += 1
+                if m < len(line) and line[m] in nws:
+                    m += 1
+                    while m < len(line) and line[m] in ws:
+                        m += 1
+            else:
+                m += 1
+                while m < len(line) and line[m] in ws:
+                    m += 1
+        if last and m < len(line):
+            out.append(line[i:].rstrip(ws) if ws else line[i:])
+        else:
+            out.append(line[i:j])
+        i = m
+    return out
 
 
 def awk_unescape(s):
@@ -100,6 +138,128 @@ def awk_commands(script):
         if m.group(0) == "|&" or not re.match(r"\s*getline\b", right):
             segs.append(right)
     return [awk_segment(x, lits) for x in segs if x.strip()]
+
+
+LONG_OUTPUT = lazyre.compile(r"--o(?:u(?:t(?:p(?:u(?:t)?)?)?)?)?")
+LONG_OUTPUT_EQ = lazyre.compile(r"--o(?:u(?:t(?:p(?:u(?:t)?)?)?)?)?=")
+SED_WRITE = lazyre.compile(r"(?:^|[\s;{}!/$\d])w\s*([^\s;}]+)")
+XXD_VALUED = ("-c", "-l", "-s", "-g", "-o", "-n", "-b", "-e")
+
+
+def strip_output_flag(args):
+    kept, out, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            kept.extend(args[i:])
+            break
+        if LONG_OUTPUT.fullmatch(a) and i + 1 < len(args):
+            out.append(args[i + 1])
+            i += 2
+        elif LONG_OUTPUT_EQ.match(a):
+            out.append(a.split("=", 1)[1])
+            i += 1
+        elif a.startswith("-") and not a.startswith("--") and "o" in a[1:]:
+            k = a.index("o")
+            if k > 1:
+                kept.append(a[:k])
+            if a[k + 1:]:
+                out.append(a[k + 1:])
+                i += 1
+            elif i + 1 < len(args):
+                out.append(args[i + 1])
+                i += 2
+            else:
+                i += 1
+        else:
+            kept.append(a)
+            i += 1
+    return kept, out
+
+
+def split_operand(args, valued, nth):
+    kept, out, seen, i = [], [], 0, 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            kept.append(a)
+            i += 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            take = 2 if a in valued else 1
+            kept.extend(args[i:i + take])
+            i += take
+            continue
+        if seen == nth:
+            out.append(a)
+        else:
+            kept.append(a)
+        seen += 1
+        i += 1
+    return kept, out
+
+
+def split_output(name, args):
+    if name in ("sort", "base64", "gsort", "gbase64"):
+        return strip_output_flag(args)
+    if name == "uniq":
+        return split_operand(args, ("-f", "-s"), 1)
+    if name == "xxd":
+        return split_operand(args, XXD_VALUED, 1)
+    return args, []
+
+
+STDIN_UTILS = {
+    "cat": "", "rev": "", "wc": "", "tr": None, "head": "nc", "tail": "nc", "cut": "bcfd", "sort": "kotTS",
+    "uniq": "fsw", "grep": "efmABC", "sed": "ef", "awk": "Ffv",
+}
+
+
+def consumes_stdin(name, args):
+    valued = STDIN_UTILS.get(name)
+    if name == "tr":
+        return True
+    if valued is None:
+        return False
+    operands, has_script, i = [], False, 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            operands.extend(args[i:])
+            break
+        if a == "-" or not a.startswith("-"):
+            operands.append(a)
+            continue
+        if a.startswith("--"):
+            continue
+        for k, c in enumerate(a[1:], 1):
+            if c in valued:
+                val = a[k + 1:] or (args[i] if i < len(args) else "")
+                if not a[k + 1:]:
+                    i += 1
+                if c in "ef" and name in ("grep", "sed"):
+                    has_script = True
+                if c == "f" and name == "awk":
+                    has_script = True
+                if name in ("head", "tail") and val.strip("0+") == "" and val:
+                    return False
+                break
+    if name in ("grep", "sed", "awk") and not has_script and operands:
+        if name == "awk" and not shellawk.reads_input(operands[0]):
+            return False
+        operands = operands[1:]
+    return not operands or "-" in operands
+
+
+def output_operands(name, args):
+    if name == "sed":
+        return [m for a in args if not a.startswith("-") for m in SED_WRITE.findall(a)]
+    if name == "time":
+        return strip_output_flag(args[:2])[1]
+    if name == "script":
+        return split_operand(args, ("-t", "-c", "-T", "-I", "-O", "-B", "-E", "-m", "-s"), 0)[1]
+    return []
 
 
 class Builtins:
@@ -438,12 +598,7 @@ class Builtins:
         if names == ["REPLY"]:
             st.setv("REPLY", (line,))
             return [""]
-        if ifs == " \t\n":
-            pieces = line.strip(" \t\n").split(None, len(names) - 1) if len(names) > 1 else [line.strip(" \t\n")]
-        elif not ifs:
-            pieces = [line]
-        else:
-            pieces = re.split("[" + re.escape(ifs) + "]", line, maxsplit=len(names) - 1)
+        pieces = read_split(line, ifs, len(names))
         for k, n in enumerate(names):
             st.setv(n, (pieces[k] if k < len(pieces) else "",))
         return [""]
@@ -492,7 +647,11 @@ class Builtins:
         if rest and rest[0] == "-v" and len(rest) >= 3:
             name = rest[1]
             res = self.emulate("printf", rest[2:], None, st)
-            st.setv(re.sub(r"\[.*", "", name), (res if res is not None else OPAQUE,))
+            if res == "" and rest[2] and not rest[2].replace("%b", ""):
+                vals = st.pvbuf
+            else:
+                vals = st.pvbuf = (res if res is not None else OPAQUE,)
+            st.setv(re.sub(r"\[.*", "", name), vals)
             st.status = None
             return [""]
         res = self.emulate("printf", rest, None, st)
@@ -508,17 +667,44 @@ class Builtins:
         st.status = None
         return [text]
 
+    @staticmethod
+    def enter_penv(st, penv):
+        saved = []
+        for k, v in (penv or {}).items():
+            if k is None:
+                continue
+            saved.append((k, st.v.get(k), k in st.exp))
+            st.v[k] = (v,) if v is not None else ("",)
+            st.exp.add(k)
+        return saved
+
+    @staticmethod
+    def leave_penv(st, saved):
+        for k, v, e in reversed(saved):
+            if v is None:
+                st.v.pop(k, None)
+            else:
+                st.v[k] = v
+            if not e:
+                st.exp.discard(k)
+
     def b_eval(self, rest, revs, penv, st, inp, depth):
         text = " ".join(rest)
-        return self.run_script(text, st, inp)
+        saved = self.enter_penv(st, penv)
+        try:
+            return self.run_script(text, st, inp)
+        finally:
+            self.leave_penv(st, saved)
 
     def b_source(self, rest, revs, penv, st, inp, depth):
         st.retok += 1
+        saved = self.enter_penv(st, penv)
         try:
             outs = self.source_file(rest, revs, penv, st, inp, depth)
         except ReturnFn as e:
             outs = getattr(e, "out", [""])
         finally:
+            self.leave_penv(st, saved)
             st.retok -= 1
         if st.traps:
             self.fire_trap(st, "RETURN")
@@ -960,10 +1146,12 @@ class Builtins:
                 chunks = [items[k:k + size] for k in range(0, len(items), size)]
             else:
                 chunks = [items]
-            for ch in chunks[:8]:
+            for ch in chunks[:2000]:
                 batches.append(cmd + ch)
+        flags = [any(OPAQUE in w or self.norm(w, st) in self.files or self.norm(w, st) in self.dirs for w in b[len(cmd):] or b) for b in batches]
+        picked = [b for b, f in zip(batches, flags) if f][:200] + [b for b, f in zip(batches, flags) if not f][:16]
         outs = [""]
-        for b in batches[:16]:
+        for b in picked:
             outs = cat(outs, self.exec_cmd(b, [False] * len(b), penv, st, None, depth + 1, None, 2))
         return outs
 
@@ -983,65 +1171,108 @@ class Builtins:
 
     def w_find(self, rest, revs, penv, st, inp, depth):
         i = 0
-        starts = []
+        starts, sev = [], []
         while i < len(rest) and rest[i] in ("-H", "-L", "-P", "-E", "-X", "-x", "-d", "-s"):
             i += 1
         while i < len(rest) and (not rest[i].startswith("-") or rest[i] == "-") and rest[i] not in ("(", "!", ")"):
             starts.append(rest[i])
+            sev.append(bool(revs[i]) if i < len(revs) else False)
             i += 1
         starts = starts or ["."]
-        values = list(starts)
-        for s in starts[:2]:
-            d = self.norm(s, st)
-            for name in self.listdir(d)[:8]:
-                values.append(posixpath.join(s, name))
-        outs = [""]
-        ran = False
-        j = i
-        while j < len(rest):
-            if rest[j] in ("-exec", "-execdir", "-ok", "-okdir"):
-                k = j + 1
-                while k < len(rest) and rest[k] not in (";", "+"):
-                    k += 1
-                cmd = rest[j + 1:k]
-                plus = k < len(rest) and rest[k] == "+"
-                j = k
-                ran = True
-                if not cmd:
-                    j += 1
-                    continue
-                if plus:
-                    inv = []
-                    for c in cmd:
-                        if c == "{}":
-                            inv.extend(values)
-                        else:
-                            inv.append(c)
-                    invs = [inv]
+        sev = sev or [False]
+        import shellfind
+        tree, opts = shellfind.parse(rest[i:])
+        state = {"outs": [""], "left": shellfind.MAX_ENTRIES, "kept": 4 * shellfind.MAX_ENTRIES, "cut": False, "execs": 0, "pruned": set(), "plus": {}, "dels": []}
+
+        def run(inv, evs):
+            state["outs"] = cat(state["outs"], self.exec_cmd(inv, evs, penv, st, None, depth + 1, None, 2))
+
+        def act(node, ent):
+            kind = node[0]
+            if kind == "print":
+                state["outs"] = cat(state["outs"], [ent[0] + node[1]])
+            elif kind == "prune":
+                state["pruned"].add(ent[1])
+            elif kind == "delete":
+                state["dels"].append((ent[0], ent[5]))
+            elif kind == "exec" and node[1]:
+                if node[2]:
+                    state["plus"].setdefault(id(node), (node, []))[1].append((ent[0], ent[5]))
+                elif state["execs"] < 60:
+                    state["execs"] += 1
+                    run([c.replace("{}", ent[0]) for c in node[1]], [ent[5] and "{}" in c for c in node[1]])
+            return True
+
+        def walk(disp, a, is_dir, level, ev):
+            if level > 24:
+                state["cut"] = True
+                return
+            known = a in self.files or a in self.dirs
+            if state["left" if not known else "kept"] <= 0:
+                state["cut"] = True
+                return
+            state["left" if not known else "kept"] -= 1
+            if level >= opts.mindepth:
+                shellfind.evaluate(tree, (disp, a, is_dir, level, False, ev), act)
+            if is_dir and level < opts.maxdepth and a not in state["pruned"]:
+                for name in self.listdir(a):
+                    c = posixpath.join(a, name)
+                    walk(posixpath.join(disp, name), c, c in self.dirs or os.path.isdir(c), level + 1, ev)
+
+        for s, ev in zip(starts, sev):
+            a = self.norm(s, st)
+            known = self.exists(a)
+            walk(s, a, (a in self.dirs or os.path.isdir(a)) if known else None, 0, ev)
+        for node, names in state["plus"].values():
+            inv, evs = [], []
+            for c in node[1]:
+                if c == "{}":
+                    inv.extend(n for n, _ in names)
+                    evs.extend(e for _, e in names)
                 else:
-                    invs = [[c.replace("{}", v) for c in cmd] for v in values[:6]]
-                for inv in invs:
-                    outs = cat(outs, self.exec_cmd(inv, [False] * len(inv), penv, st, None, depth + 1, None, 2))
-            elif rest[j] == "-delete":
-                        self.rules.check(Call("rm", ["-rf"] + list(starts), self.make_env(st, penv), st.cwd, "", [False] * (1 + len(starts))))
-            j += 1
+                    inv.append(c)
+                    evs.append(False)
+            run(inv, evs)
+        if state["cut"]:
+            for node in shellfind.execs(tree):
+                for s in starts:
+                    tail = s.rstrip("/") + "/"
+                    run([c.replace("{}", tail) for c in node[1]], ["{}" in c for c in node[1]])
+        if state["dels"]:
+            self.rules.check(Call("rm", ["-rf"] + [d for d, _ in state["dels"]], self.make_env(st, penv), st.cwd, "", [False] + [e for _, e in state["dels"]]))
         st.status = None
-        if not ran or outs == [""]:
-            return [OPAQUE] if any(a in ("-print", "-print0") for a in rest) or not ran else outs
-        return outs
+        return cat(state["outs"], [OPAQUE]) if state["cut"] else state["outs"]
 
     def awk_exec(self, args, st, stdin=None, penv=None):
         sep, script, files, assigns = shellawk.parse_args(args, lambda f: (self.read_alts(f, st) or [None])[0] or "")
         if script is None or OPAQUE in script:
             return
-        data = "".join((self.read_alts(f, st) or [""])[0] or "" for f in files) if files else (stdin or "")
-        mini = shellawk.run(script, sep, assigns, data, self.make_env(st, penv))
-        if mini is not None:
+        alts = [[stdin or ""] if f == "-" else self.read_alts(f, st) for f in files]
+        unknown = any(a is None for a in alts)
+        variants = [stdin or ""]
+        if files:
+            variants = [""]
+            if not unknown:
+                for a in alts:
+                    variants = [v + (x or "") for v in variants for x in a][:8]
+                unknown = any(len(a) > 1 for a in alts) and len(variants) >= 8
+        ran = False
+        for data in variants:
+            mini = shellawk.run(script, sep, assigns, data, self.make_env(st, penv))
+            if mini is None:
+                continue
+            ran = True
+            for dest, text, app in mini[3]:
+                if OPAQUE not in dest and dest:
+                    self.write_file(dest, text, app, st)
             for cmd, text in mini[1]:
                 self.awk_sh(cmd, Inp(text), st)
             for cmd in mini[2]:
                 self.awk_sh(cmd, None, st)
+        if ran and not unknown:
             return
+        for dest in re.findall(r">>?\s*\"([^\"\n]+)\"", script):
+            self.write_file(dest, OPAQUE, False, st)
         for text in awk_commands(script):
             bare = text.replace(OPAQUE, "").strip()
             if not bare:
@@ -1059,7 +1290,7 @@ class Builtins:
         except (ExitShell, ReturnFn, LoopCtl):
             pass
 
-    def shell_cmd(self, name, rest, penv, st, inp, depth):
+    def shell_cmd(self, name, rest, penv, st, inp, depth, invoked=None):
         i, cflag, sflag, interactive, login, noexec = 0, False, False, False, False, False
         rc = {"file": None, "norc": False, "noprofile": False}
         while i < len(rest):
@@ -1099,12 +1330,12 @@ class Builtins:
         if noexec:
             st.status = True
             return [""]
-        text, args, arg0 = None, [], "bash"
+        text, args, arg0 = None, [], invoked or name
         if cflag:
             if i < len(rest):
                 text = rest[i]
                 args = rest[i + 2:]
-                arg0 = rest[i + 1] if i + 1 < len(rest) else "bash"
+                arg0 = rest[i + 1] if i + 1 < len(rest) else invoked or name
             else:
                 text = ""
         elif i < len(rest) and not sflag and rest[i] not in STDIN_PATHS:
@@ -1171,6 +1402,7 @@ class Builtins:
         c = self.child_state(st, penv)
         c.pos = list(args)
         c.arg0 = arg0
+        c.dialect = name
         if (rc or {}).get("x") or "xtrace" in (c.v.get("SHELLOPTS") or ("",))[0].split(":"):
             c.opts.add("xtrace")
         outs = [""]

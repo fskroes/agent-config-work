@@ -3,7 +3,7 @@ import posixpath
 import re
 import lazyre
 
-from shellexpand import DEFAULT_IFS, MAXALT, OPAQUE, Arith, ArithUnknown, glob_match, glob_to_re, has_glob, norm_path
+from shellexpand import DEFAULT_IFS, MAXALT, OPAQUE, Arith, ArithUnknown, ExpandError, glob_match, glob_to_re, has_glob, norm_path
 from shellparse import Parser, ansi_c
 
 CAP = 64
@@ -247,7 +247,7 @@ class Expander:
             mode = "q" if p[2] else "u"
             res = []
             for o in self.run_capture(p[1], st):
-                o = o.rstrip("\n")
+                o = o.replace("\x00", "").rstrip("\n")
                 res.append([(o, mode, o == "")])
             return dedupe(res) or [[("", mode, True)]]
         if k == "a":
@@ -349,6 +349,7 @@ class Expander:
                 if not pieces:
                     if state["ex"]:
                         flush()
+                    state["ev"] = True
                     continue
                 for idx, pc in enumerate(pieces):
                     if idx:
@@ -370,6 +371,8 @@ class Expander:
                 m = self.glob(pat, st)
                 if m:
                     out.extend((x, ev) for x in m)
+                    continue
+                if "shopt:nullglob" in st.opts:
                     continue
             out.append((v, ev))
         return out
@@ -451,8 +454,11 @@ class Expander:
         except ArithUnknown:
             self.arith_taint(text, st)
             return OPAQUE
-        except (ValueError, RecursionError, OverflowError, ZeroDivisionError):
-            return "0"
+        except (RecursionError, OverflowError):
+            self.arith_taint(text, st)
+            return OPAQUE
+        except (ValueError, ZeroDivisionError):
+            raise ExpandError("arith")
 
     def arith_taint(self, text, st):
         for m in ARITH_ASSIGN.finditer(text):
@@ -515,7 +521,7 @@ class Expander:
             return [OPAQUE]
         if a is None:
             v = st.get(name)
-            return [v[0]] if v is not None else []
+            return [tuple(v)] if v is not None else []
         return [a[k] for k in self.arr_keys(a)]
 
     @staticmethod
@@ -540,22 +546,23 @@ class Expander:
 
     def lookup(self, name, pre, sub, st):
         if pre == "!":
+            if sub in ("@", "*"):
+                a = st.arr.get(name)
+                if a is None:
+                    a = {"0": ""} if self.scalar_vals(name, st) is not None else {}
+                return [(sub, list(self.arr_keys(a)), True)]
             base = self.lookup(name, None, sub, st)
             outs = []
             for kind, data, isset in base:
-                if kind == "s":
-                    if sub in ("@", "*"):
-                        a = st.arr.get(name) or {}
-                        outs.append(("@", list(self.arr_keys(a)), True))
-                    else:
-                        ref = data
-                        m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?", ref)
-                        if m:
-                            outs.extend(self.lookup(m.group(1), None, m.group(2), st))
-                        elif ref in VOLATILE or ref in UNSET_32 or ref.isdigit() or ref in ("#", "?", "@", "*"):
-                            outs.extend(self.lookup(ref, None, None, st))
-                        else:
-                            outs.append(("s", "", False))
+                if kind != "s":
+                    outs.append(("s", "", False))
+                    continue
+                ref = data
+                m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?", ref)
+                if m:
+                    outs.extend(self.lookup(m.group(1), None, m.group(2), st))
+                elif ref in VOLATILE or ref in UNSET_32 or ref.isdigit() or ref in ("#", "?", "@", "*"):
+                    outs.extend(self.lookup(ref, None, None, st))
                 else:
                     outs.append(("s", "", False))
             return outs or [("s", "", False)]

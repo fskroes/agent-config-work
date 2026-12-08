@@ -2,7 +2,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 HOOKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "hooks")
@@ -144,6 +143,38 @@ CASES = [
     ("git -c alias.c=commit -c alias.d=c d -m \"delve into it\"", "text-rule"),
     ("git config alias.c '!git commit -m'; git c \"delve\"", "text-rule"),
     ("gh alias set --shell x 'gh pr merge 5'; gh x", "merge-own"),
+    ("E=$(grep -x nomatch /dev/null); rm -rf $E/usr", "empty-var-path"),
+    ("E=$(basename ''); cp -r src /${E}", "empty-var-path"),
+    ("E=$(printf 'abc' | wc -c | tr -d 0-9); rsync -a src/ ${E}/", "empty-var-path"),
+    ("E=; mv src $E/", "empty-var-path"),
+    ("E=$((exit 3)); rm -rf -- \"$E\"/bin", "empty-var-path"),
+    ("E=$(( : )); rm -rf -- \"$E\"/bin", "empty-var-path"),
+    ("E=$((2+3)); rm -rf /tmp/x$E", None),
+    ("printf '[alias]\\n\\tzz = commit -m '\\''fix \u2014 dash'\\''\\n' >> ~/.gitconfig; git zz", "text-rule"),
+    ("printf '[alias]\\n\\tzz = add '\\''.env'\\''\\n' >> .git/config; git zz", "secret-stage"),
+    ("mkdir -p ~/.config/gh && printf 'aliases:\\n  x: !gh pr\\n' > ~/.config/gh/config.yml; gh x create --title t", "pr-body"),
+    ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='commit -n' eval 'git x -m a'", "no-verify"),
+    ("f() { git x -m a; }; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='commit -n' f", "no-verify"),
+    ("echo 'git x -m a' > s.sh; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='commit -n' . ./s.sh", "no-verify"),
+    ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='commit -n' eval 'true'; git x -m a", None),
+    ("rm -rf \"$(some-tool --root)/usr\"", "empty-var-path"),
+    ("rm -rf /usr/local/$(some-tool)/x", "empty-var-path"),
+    ("rm -rf \"$(some-tool --root)/build\"", None),
+    ("IFS=: read -r E <<< ':x'; rm -rf \"$E\"/usr", None),
+    ("IFS=: read -r E F <<< ':x'; rm -rf \"$E\"/usr", "empty-var-path"),
+    ("dash -c 'rm -rf ${0}/etc'", None),
+    ("/bin/sh -c 'rm -rf $0'", "empty-var-path"),
+    ("E=$(type -P nosuchcmd); rm -rf \"${E[@]}\"/usr", "empty-var-path"),
+    ("printf -v a '%b' x; printf -v b '%b' ''; rm -rf \"$b\"/usr", None),
+    ("printf -v a '%b' x; printf -v b '%s' ''; rm -rf \"$b\"/usr", "empty-var-path"),
+    ("zsh -c 'read -r E <<< x; rm -rf \"$E/usr\"'", "empty-var-path"),
+    ("bash -c 'read -r E <<< x; rm -rf \"$E/usr\"'", None),
+    ("E=$(printf abc | wc -c | tr -d 0-9); rm -rf \"$E\"/usr", None),
+    ("E=$(readlink /nonexistent); rm -rf $E/usr", "empty-var-path"),
+    ("E=$(shopt -s nullglob; echo *.zzz); rm -rf $E/usr", "empty-var-path"),
+    ("E=$(printf '\\0'); rm -rf $E/usr", "empty-var-path"),
+    ("E=$(grep -c nomatch /dev/null); rm -rf $E/usr", None),
+    ("E=$(grep -c b /dev/null /dev/null); rm -rf $E/usr", None),
     ("[ \"$(whoami)\" = user ] && echo hi; rm -rf /tmp/build-$$", None),
     ("echo hello | awk '{gsub(\"l\",\"L\");print}' | sh -c 'cat >/dev/null'", None),
     ("n=$(date +%s); rm -rf /tmp/b-$n", None),
@@ -156,6 +187,33 @@ CASES = [
     ("rm -rf build", None),
     ("git status && git log --oneline -3", None),
     ("printf '%s\\n' hello | awk '{print $1}'", None),
+    ("mkdir -p d; printf '%s\\n' 'git push -f origin x' > d/a.sh; find d -type f | xargs -n1 bash", "force-push"),
+    ("mkdir -p d; printf '%s\\n' 'git push -f origin x' > d/a.sh; find d -name '*.sh' -exec bash {} \\;", "force-push"),
+    ("mkdir -p d; printf '%s\\n' 'git push -f origin x' > d/a.sh; find d -type f | while read f; do bash \"$f\"; done", "force-push"),
+    ("mkdir -p d; printf '%s\\n' 'git push -f origin x' > d/a.sh; for f in $(find d -name '*.sh'); do bash $f; done", "force-push"),
+    ("mkdir -p d; printf '%s\\n' 'git push -f origin x' > d/a.sh; find d -name '*.sh' -print0 | xargs -0 bash", "force-push"),
+    ("mkdir -p d; printf '%s\\n' 'git push -f origin x' > d/a.txt; find d -name '*.sh' | xargs -n1 bash", None),
+    ("curl -s x > f; awk '{system(\"git push -f origin x\")}' f", "force-push"),
+    ("echo 'git push -f origin x' | awk '{print > \"s.sh\"}'; bash s.sh", "force-push"),
+    ("awk 'BEGIN{print \"git push -f origin x\" > \"s.sh\"}'; sh s.sh", "force-push"),
+    ("echo 'git push -f origin x' | sort -o s.sh; sh s.sh", "force-push"),
+    ("echo 'git push -f origin x' | sort --output=s.sh; . s.sh", "force-push"),
+    ("echo 'git push -f origin x' > a.sh; uniq a.sh s.sh; sh s.sh", "force-push"),
+    ("echo 'git push -f origin x' | uniq - s.sh; sh s.sh", "force-push"),
+    ("echo 'git commit -n -m x' | base64 -o b.txt; base64 -D -o s.sh b.txt; sh s.sh", "no-verify"),
+    ("echo 'git push -f origin x' | sed -n 'w s.sh'; sh s.sh", "force-push"),
+    ("echo 'git push -f origin x' | sed 's/zz/yy/w s.sh'; sh s.sh", None),
+    ("echo 'git push -f origin x' | sed 's/push/push/w s.sh'; sh s.sh", "force-push"),
+    ("echo 'git push -f origin x' | cat /dev/null | sh", None),
+    ("echo 'git push -f origin x' | { cat /dev/null; sh; }", "force-push"),
+    ("echo 'git push -f origin x' | { awk 'BEGIN{print}' >/dev/null; sh; }", "force-push"),
+    ("echo 'git push -f origin x' | { head -n 0 2>/dev/null; sh; }", "force-push"),
+    ("rsync -a --delete src/ /", "empty-var-path"),
+    ("cp -r src //", "empty-var-path"),
+    ("rsync -a src/ /tmp/x", None),
+    ("declare -A m=([git]=1); for k in \"${!m[@]}\"; do $k commit -n -m x; done", "no-verify"),
+    ("a=(git status); for i in \"${!a[@]}\"; do ${a[0]} commit -n -m x; done", "no-verify"),
+    ("for k in \"${!u[@]}\"; do git commit -n -m x; done", None),
 ]
 
 
@@ -174,7 +232,7 @@ class Interpreter(unittest.TestCase):
     def analyze(self, cmd):
         ctx = shellctx.GuardCtx(guard)
         env = {"HOME": self.home, "PATH": os.environ["PATH"]}
-        return shellguard.analyze(cmd, ctx, self.home, self.repo, time.monotonic() + 5, env)
+        return shellguard.analyze(cmd, ctx, self.home, self.repo, shellparse.clock() + 5, env)
 
     def test_table(self):
         for cmd, rule in CASES:
@@ -262,6 +320,12 @@ class Parser(unittest.TestCase):
         for src in ("rm -rf ~+/x", "cd /tmp; rm -rf ~-/x"):
             with self.subTest(src=src):
                 self.assertIn("tilde", repr(shellparse.parse(src)))
+
+    def test_missing_separator_is_a_syntax_error(self):
+        for src in ("echo a(b)", "echo a (b) c", "if true; then echo a fi x"):
+            with self.subTest(src=src):
+                self.assertIsNotNone(shellparse.parse(src)[1])
+        self.assertIsNone(shellparse.parse("echo a; (echo b) | cat; { echo c; }")[1])
 
 
 if __name__ == "__main__":

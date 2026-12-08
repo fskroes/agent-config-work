@@ -2,13 +2,12 @@ import itertools
 import os
 import posixpath
 import re
-import time
 
-from shellbuiltin import Builtins, BUILTINS, WRAPPERS, SHELLS
+from shellbuiltin import Builtins, BUILTINS, WRAPPERS, SHELLS, consumes_stdin, output_operands, split_output
 from shellcall import Call, MAX_ALTS, MAX_OUT, cat, union
-from shellexpand import (OPAQUE, MAXALT, Abort, ArithUnknown, Budget, ExitShell, Inp, LoopCtl, ReturnFn, St, glob_match, has_glob,
+from shellexpand import (OPAQUE, MAXALT, Abort, ArithUnknown, Budget, ExitShell, ExpandError, Inp, LoopCtl, ReturnFn, St, glob_match, has_glob,
                          norm_path)
-from shellparse import Deadline, ParseError, decl_tilde, parse
+from shellparse import Deadline, ParseError, clock, decl_tilde, parse
 from shellrules import Rules, resolve_git
 from shellutils import INERT_OUT, util
 from shellword import Expander, dedupe, reduce_values, shquote
@@ -137,7 +136,7 @@ class Interp(Expander, Builtins):
         self.steps += n
         if self.steps > self.budget:
             raise Budget()
-        if time.monotonic() > self.deadline:
+        if clock() > self.deadline:
             raise Deadline()
 
     def make_env(self, st, penv):
@@ -354,6 +353,9 @@ class Interp(Expander, Builtins):
             except (ExitShell, ReturnFn, LoopCtl) as e:
                 e.out = cat(outs, getattr(e, "out", [""]))
                 raise
+            except ExpandError:
+                st.status = False
+                o = [""]
             tgt = st.fds.get(1) if st.fds else None
             if tgt is not None and tgt != "stdout":
                 self.emit_file(tgt, o, st)
@@ -968,7 +970,10 @@ class Interp(Expander, Builtins):
 
         return call
 
-    def exec_named(self, name, rest, revs, penv, st, inp, depth, assigns=None, skip=0):
+    def exec_named(self, name, rest, revs, penv, st, inp, depth, assigns=None, skip=0, invoked=None):
+        for dest in output_operands(name, rest)[:6]:
+            if dest and OPAQUE not in dest:
+                self.write_file(dest, OPAQUE, False, st)
         b = BUILTINS.get(name)
         if b is not None:
             return getattr(self, b)(rest, revs, penv, st, inp, depth)
@@ -982,21 +987,31 @@ class Interp(Expander, Builtins):
                 return self.exec_cmd([target] + list(rest), [target] + list(revs), penv, st, inp, depth + 1, assigns, 2)
             return self.alts_run(st, [self.hash_runner(name, t, rest, revs, penv, inp, depth, assigns) for t in targets])
         if name in SHELLS:
-            return self.shell_cmd(name, rest, penv, st, inp, depth)
+            return self.shell_cmd(name, rest, penv, st, inp, depth, invoked)
         if name in STUBS:
             self.fs_dirty = self.fs_dirty or may_create_dirs(name, rest)
             return self.emit(name, rest, revs, penv, st, inp)
         if name in ("mkfifo", "mknod"):
             self.incomplete = True
         text = inp.text[inp.pos:] if inp is not None else None
+        kept, dests = split_output(name, rest)
         if name in INERT_OUT and name not in ("date", "mktemp", "which", "type", "whoami", "id", "hostname", "uname", "logname"):
             self.fs_dirty = self.fs_dirty or name in ("ln", "install")
             self.inert(name, rest, st)
             st.status = True if name in ("true", ":") else None
             return [""]
-        res = self.emulate(name, rest, text, st, penv)
+        res = self.emulate(name, kept, text, st, penv)
+        reads = inp is not None and consumes_stdin(name, kept)
+        if dests:
+            for d in dests[:4]:
+                if d and OPAQUE not in d:
+                    self.write_file(d, res if res is not None else OPAQUE, False, st)
+            if reads:
+                inp.pos = len(inp.text)
+            st.status = None
+            return [""]
         if res is not None:
-            if inp is not None and name in ("cat", "tr", "cut", "head", "tail", "sort", "uniq", "grep", "sed", "awk", "rev", "wc"):
+            if reads:
                 inp.pos = len(inp.text)
             return [res]
         self.fs_dirty = self.fs_dirty or may_create_dirs(name, rest)
@@ -1089,8 +1104,9 @@ class Interp(Expander, Builtins):
         if penv:
             for k, v in penv.items():
                 if k is not None:
-                    saved[k] = st.v.get(k)
+                    saved[k] = (st.v.get(k), k in st.exp)
                     st.v[k] = (v,) if v is not None else ("",)
+                    st.exp.add(k)
         try:
             try:
                 outs = self.run_node(st.funcs[name], st, inp)
@@ -1111,11 +1127,13 @@ class Interp(Expander, Builtins):
                     st.v.pop(k, None)
                 else:
                     st.v[k] = v
-            for k, v in saved.items():
+            for k, (v, e) in saved.items():
                 if v is None:
                     st.v.pop(k, None)
                 else:
                     st.v[k] = v
+                if not e:
+                    st.exp.discard(k)
             st.restore_pos(saved_pos)
 
     def exec_path(self, name, rest, revs, penv, st, inp, depth, assigns=None):
@@ -1125,7 +1143,7 @@ class Interp(Expander, Builtins):
         if alts is not None and not name.startswith("/usr/") and not name.startswith("/bin/"):
             return self.run_files(alts, rest, penv, st, inp)
         if base in BUILTINS or base in WRAPPERS or base in SHELLS or base in STUBS or base in INERT_OUT:
-            return self.exec_named(base, rest, revs, penv, st, inp, depth + 1)
+            return self.exec_named(base, rest, revs, penv, st, inp, depth + 1, None, 0, name)
         text = inp.text[inp.pos:] if inp is not None else None
         res = self.emulate(base, rest, text, st, penv)
         if res is not None:
@@ -1341,14 +1359,15 @@ class Interp(Expander, Builtins):
 
     def in_texts(self, r, st):
         op, tparts, heredoc = r[2], r[3], r[4]
+        zfail = [""] if st.dialect == "zsh" else []
         if op in ("<<", "<<-"):
             if heredoc is None:
                 return None
             if heredoc.quoted or heredoc.parts is None:
-                return [heredoc.body or ""]
-            return self.word_str(heredoc.parts, st)
+                return [heredoc.body or ""] + zfail
+            return self.word_str(heredoc.parts, st) + zfail
         if op == "<<<":
-            return [t + "\n" for t in self.word_str(tparts, st)]
+            return [t + "\n" for t in self.word_str(tparts, st)] + zfail
         texts = []
         for t in self.word_str(tparts, st) if tparts else []:
             if OPAQUE in t:
@@ -1443,7 +1462,7 @@ def analyze(text, ctx, home, cwd, deadline, env=None, budget=8000):
         except (ExitShell, ReturnFn, LoopCtl):
             pass
         ip.run_traps(st)
-    except (Budget, Deadline, Abort, RecursionError):
+    except (Budget, Deadline, Abort, RecursionError, ExpandError):
         res.incomplete = True
     except ParseError:
         res.incomplete = True

@@ -8,7 +8,7 @@ import time
 import lazyre
 
 CHILD_BUDGET = 2.2
-PARENT_BUDGET = 3.2
+PARENT_BUDGET = 5.5
 BIG_COMMAND = 1 << 20
 RECURSION = 5000
 
@@ -55,9 +55,10 @@ def strongest(*items):
 def deep(g, cmd, cwd):
     import shellctx
     import shellguard
+    import shellparse
     home = os.path.expanduser("~")
     ctx = shellctx.GuardCtx(g)
-    res = shellguard.analyze(cmd, ctx, home, cwd or os.getcwd(), time.monotonic() + CHILD_BUDGET)
+    res = shellguard.analyze(cmd, ctx, home, cwd or os.getcwd(), shellparse.clock() + CHILD_BUDGET)
     best = None
     for rule, kind, reason in res.hits:
         if best is None or (kind == "deny" and best[1] != "deny"):

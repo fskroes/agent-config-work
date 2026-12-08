@@ -50,7 +50,7 @@ flowchart LR
 | Part | What it does |
 |---|---|
 | Rules (`copilot-instructions.md`) | How to work: triage each task by size, one worktree and one branch per session, tests with each change, a cold critic pass on larger work, a PR at the end. |
-| Guard hook (`hooks/`) | Runs before each Bash, Edit and Write call. Refuses an edit in the shared checkout, a plain push to `main`, a force push without lease, `--no-verify`, staging a secret file and a new code comment. Asks before `git reset --hard`, `git clean -f` and `rm -rf`. |
+| Guard hook (`hooks/`) | Runs before each Bash, Edit and Write call. Refuses an edit in the shared checkout, a plain push to `main`, a force push without lease, `--no-verify`, staging a secret file and a new code comment. Asks before `git reset --hard`, `git clean -f` and `rm -rf`. It reads a Bash command like a shell does: it expands quotes, variables, command substitutions, functions, aliases, `eval`, `bash -c` and here-documents, then applies the rules to the commands that result. When it cannot parse a command, runs out of time or crashes, it asks if the text looks like a destructive or secret command. |
 | Worktree scripts (`scripts/worktree-*.sh`) | Give each agent session its own git worktree and branch, so parallel sessions never edit the same files. |
 | Commit hooks (`scripts/repo_check.py`, `scripts/repo-hooks.sh`) | The same commit rules for every agent and every person, in each repo under `~/dev`. |
 | Skills (`skills/`) | `large-task`, `critic`, `verify-examples`, `background-job`, `show-me`, `reframe`. |
@@ -89,3 +89,14 @@ git pull --ff-only && ./install.sh
 ```
 
 `./install.sh --help` lists every file it writes.
+
+## Test the guard
+
+```bash
+python3 -m unittest tests.guard.test_shellguard                 # unit table, no jail
+python3 -m tests.guard.score CASES.jsonl --jobs 6               # oracle: stub binaries log what the shell really ran
+python3 -m tests.guard.benign check                             # real past commands must not gain a deny or an ask
+python3 -m tests.guard.latency                                  # p50, p90 and p99 of the hook
+```
+
+The oracle runs each case in a jail with stub `git`, `gh`, `rm` and others on `PATH`. A case that really expands to a violation while the guard prints nothing is a bypass.
