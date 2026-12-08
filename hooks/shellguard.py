@@ -3,18 +3,16 @@ import os
 import posixpath
 import re
 
+import shellinterp
 from shellbuiltin import Builtins, BUILTINS, WRAPPERS, SHELLS, consumes_stdin, output_operands, split_output
 from shellcall import Call, MAX_ALTS, MAX_OUT, cat, union
 from shellexpand import (OPAQUE, MAXALT, Abort, ArithUnknown, Budget, ExitShell, ExpandError, Inp, LoopCtl, ReturnFn, St, glob_match, has_glob,
                          norm_path)
 from shellparse import Deadline, ParseError, clock, decl_tilde, parse
-from shellrules import Rules, resolve_git
+from shellrules import GUARD_MUTATORS, STUBS, Rules, resolve_git
 from shellutils import INERT_OUT, util
 from shellword import Expander, dedupe, reduce_values, shquote
 
-STUBS = frozenset(("git", "gh", "rm", "rsync", "cp", "mv", "ssh", "scp", "kubectl", "security", "wrangler", "sudo", "fly",
-                   "flyctl", "vercel", "docker", "systemctl", "launchctl", "pm2", "swift", "xcodebuild", "make", "mini",
-                   "npx", "pnpx", "bunx", "doas"))
 CANDIDATES = ("git", "gh", "rm", "kubectl", "wrangler", "fly", "vercel", "security", "ssh")
 PASSTHRU = frozenset(("echo", "printf", "cat", "basename", "dirname", "head", "tail", "pwd", "tee"))
 NO_CREATE = frozenset(("rm", "ssh", "kubectl", "security", "wrangler", "fly", "flyctl", "vercel", "systemctl", "launchctl", "pm2",
@@ -971,6 +969,20 @@ class Interp(Expander, Builtins):
         return call
 
     def exec_named(self, name, rest, revs, penv, st, inp, depth, assigns=None, skip=0, invoked=None):
+        if name in GUARD_MUTATORS and name not in STUBS:
+            self.rules.tamper(name, rest, st.cwd)
+        if shellinterp.INTERPRETER.match(name):
+            self.run_interpreter(name, rest, st, inp)
+        elif name in ("make", "gmake"):
+            self.run_makefile(rest, st, penv)
+        elif name == "parallel":
+            for line in shellinterp.parallel_commands(rest):
+                self.run_inner(line, st, penv)
+        else:
+            k = shellinterp.runner_offset(name, rest)
+            if k is not None and k < len(rest):
+                inner = [shellinterp.package_bin(rest[k])] + list(rest[k + 1:])
+                self.run_inner(" ".join(shquote(w) for w in inner), st, penv)
         for dest in output_operands(name, rest)[:6]:
             if dest and OPAQUE not in dest:
                 self.write_file(dest, OPAQUE, False, st)
@@ -1016,6 +1028,49 @@ class Interp(Expander, Builtins):
             return [res]
         self.fs_dirty = self.fs_dirty or may_create_dirs(name, rest)
         return [OPAQUE]
+
+    def run_inner(self, text, st, penv):
+        try:
+            self.run_script(text, self.child_state(st, penv), None)
+        except (ExitShell, ReturnFn, LoopCtl):
+            pass
+
+    def run_interpreter(self, name, rest, st, inp):
+        def read(path):
+            alts = self.files.get(self.norm(path, st))
+            return alts[0] if alts and OPAQUE not in alts[0] else None
+
+        text = inp.text[inp.pos:] if inp is not None else ""
+        for script in shellinterp.script_texts(name, rest, text, read):
+            if OPAQUE in script:
+                continue
+            for cmd in shellinterp.commands(script):
+                try:
+                    self.run_script(cmd, self.child_state(st, None), None)
+                except (ExitShell, ReturnFn, LoopCtl):
+                    pass
+
+    def run_makefile(self, rest, st, penv):
+        files, targets, overrides, base = shellinterp.makefile_args(rest)
+        cwd = self.norm(base, st) if base else st.cwd
+        if not files:
+            files = [f for f in ("GNUmakefile", "makefile", "Makefile") if self.files.get(self.norm(posixpath.join(cwd, f), st))][:1]
+        env = self.make_env(st, penv)
+        count = 0
+        for f in files[:4]:
+            alts = self.files.get(self.norm(posixpath.join(cwd, f), st))
+            if not alts or OPAQUE in alts[0]:
+                continue
+            for line in shellinterp.makefile_recipes(alts[0], targets, overrides, lambda k: env.get(k, "")):
+                count += 1
+                if count > shellinterp.MAX_MAKE_LINES:
+                    return
+                child = self.child_state(st, penv)
+                child.cwd = cwd
+                try:
+                    self.run_script(line, child, None)
+                except (ExitShell, ReturnFn, LoopCtl):
+                    pass
 
     def emulate(self, name, args, stdin, st, penv=None):
         joined = "".join(args)

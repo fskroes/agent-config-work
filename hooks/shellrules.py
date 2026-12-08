@@ -5,6 +5,7 @@ import posixpath
 import re
 import shlex
 import lazyre
+from shellcall import Call
 
 try:
     import pwd
@@ -16,6 +17,9 @@ OPAQUE = "\ue000"
 SAFE_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "/dev/null", "/Users/Shared/clitest.",
                  ACCOUNT_HOME)
 MAIN = ("main", "master")
+STUBS = frozenset(("git", "gh", "rm", "rsync", "cp", "mv", "ssh", "scp", "kubectl", "security", "wrangler", "sudo", "fly",
+                   "flyctl", "vercel", "docker", "systemctl", "launchctl", "pm2", "swift", "xcodebuild", "make", "gmake", "mini",
+                   "npx", "pnpx", "bunx", "doas"))
 
 
 def flat_path(a):
@@ -42,6 +46,8 @@ GIT_NOARG = frozenset(("-p", "--paginate", "-P", "--no-pager", "--no-replace-obj
                        "--icase-pathspecs", "--no-lazy-fetch"))
 GIT_LONGARG = ("--git-dir", "--work-tree", "--namespace", "--super-prefix")
 LOOSE_SELF_MERGE = lazyre.compile(r"self.?merge", re.I)
+GUARD_OWN = lazyre.compile(r"(?:^|/)(?:\.copilot/hooks|\.local/share/agent-config-work/rendered[^/]*/hooks)(?:/|$)")
+GUARD_MUTATORS = frozenset(("rm", "mv", "cp", "ln", "rsync", "tee", "truncate", "install", "shred", "unlink", "dd"))
 SELF_MERGE = lazyre.compile(r"(?:agent|claude)\.self.?merge", re.I)
 CONFIG_FILE = lazyre.compile(r"(?:^|/)(?:\.gitconfig|config|gitconfig|\.git/config)$")
 MERGE_API = lazyre.compile(r"pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|enqueuePullRequest|enablePullRequestAutoMerge")
@@ -258,6 +264,76 @@ def resolve_git(argv, env, aliases, depth=0):
     return found[0] if found else None
 
 
+RUNNER_CFG = lazyre.compile(
+    r"(?:core\.(?:pager|editor|sshcommand|fsmonitor|askpass)|sequence\.editor|diff\.external|gpg\.(?:[^.]+\.)?program|"
+    r"(?:difftool|mergetool)\.[^=]*\.cmd|merge\.[^=]*\.driver|filter\.[^=]*\.(?:clean|smudge|process)|"
+    r"diff\.[^=]*\.(?:textconv|command)|pager\.[^=]*|uploadpack\.packobjectshook|web\.browser|browser\.[^=]*\.cmd|"
+    r"credential\.(?:[^=]*\.)?helper|remote\.[^=]*\.(?:uploadpack|receivepack))$")
+RUNNER_ENV = ("GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_PROXY_COMMAND", "GIT_EXTERNAL_DIFF",
+              "GIT_ASKPASS", "SSH_ASKPASS", "GIT_PAGER", "EDITOR", "VISUAL")
+RUNNER_PLAIN = lazyre.compile(r"[A-Za-z0-9_.+-]+$")
+FILTER_FLAGS = ("--env-filter", "--tree-filter", "--index-filter", "--parent-filter", "--msg-filter", "--commit-filter",
+                "--tag-name-filter")
+TRANSPORT_FLAGS = ("--upload-pack", "--receive-pack", "--exec")
+
+
+def option_values(args, longs, shorts=()):
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            break
+        key, eq, val = a.partition("=")
+        if key.startswith("--") and any(l.startswith(key) and len(key) >= 4 for l in longs):
+            if eq:
+                out.append(val)
+            elif i + 1 < len(args):
+                out.append(args[i + 1])
+                i += 1
+        elif a.startswith("-") and not a.startswith("--") and len(a) >= 2 and a[1] in shorts:
+            if len(a) > 2:
+                out.append(a[2:])
+            elif i + 1 < len(args):
+                out.append(args[i + 1])
+                i += 1
+        i += 1
+    return out
+
+
+def git_runners(sub, args, cfg, env, stubs):
+    out = []
+    for k, v in cfg.items():
+        if RUNNER_CFG.match(k) and v:
+            if k.startswith("credential."):
+                if not v.startswith("!"):
+                    continue
+                v = v[1:]
+            out.append((v + ' "$@"', []))
+    for k in RUNNER_ENV:
+        v = env.get(k, "")
+        if v and not (RUNNER_PLAIN.match(v) and v not in stubs):
+            out.append((v + ' "$@"', []))
+    if sub == "rebase":
+        out.extend((v, []) for v in option_values(args, ("--exec",), "x"))
+    elif sub in ("difftool", "mergetool"):
+        out.extend((v + ' "$@"', []) for v in option_values(args, ("--extcmd",), "x"))
+    elif sub == "filter-branch":
+        out.extend((v, []) for v in option_values(args, FILTER_FLAGS))
+    elif sub == "bisect" and args[:1] == ["run"] and len(args) > 1:
+        out.append(('"$@"', args[1:]))
+    elif sub == "submodule" and "foreach" in args:
+        rest = args[args.index("foreach") + 1:]
+        while rest and rest[0].startswith("-"):
+            rest = rest[1:]
+        if rest:
+            out.append((" ".join(rest), []))
+    elif sub == "grep":
+        out.extend((v + ' "$@"', []) for v in option_values(args, ("--open-files-in-pager",), "O"))
+    elif sub in ("fetch", "pull", "push", "clone", "ls-remote"):
+        out.extend((v + ' "$@"', []) for v in option_values(args, TRANSPORT_FLAGS, "u" if sub == "clone" else ""))
+    return out
+
+
 def refspec_dest(spec):
     spec = spec.lstrip("+")
     dst = spec.split(":", 1)[1] if ":" in spec else spec
@@ -329,6 +405,7 @@ class Rules:
         self.git_alias = {}
         self.gh_alias = {}
         self.follow = []
+        self.runner_seen = set()
         self.seen = set()
         self.evpaths = set()
 
@@ -344,6 +421,8 @@ class Rules:
             self.hit("text-rule", r[0], r[1])
 
     def note_write(self, path, content):
+        if GUARD_OWN.search(flat_path(path)):
+            self.hit("guard-tamper", "ask", "this writes to the guard's own hook files")
         if CONFIG_FILE.search(path) and LOOSE_SELF_MERGE.search(content):
             self.hit("self-merge-config", "deny", "a config file now holds selfMerge")
         if path.endswith(("/.git/config", "/.gitconfig", "/gitconfig", "/git/config")):
@@ -378,6 +457,12 @@ class Rules:
                 self.hit("destructive", "ask", "rm -rf on a root, home or whole-directory path")
         elif name == "sudo":
             self.hit("sudo", "ask", "sudo")
+        elif name in ("swift", "xcodebuild", "make", "gmake"):
+            heavy = self.ctx.heavy([name] + argv)
+            if heavy:
+                self.hit("unbounded-test", "deny", "%s does not go through capped_run.py" % heavy)
+        if name in GUARD_MUTATORS:
+            self.tamper(name, argv, call.cwd)
         if name in ("rm", "rsync", "cp", "mv"):
             self.empty_var_path(name, call)
         elif name == "security":
@@ -400,6 +485,13 @@ class Rules:
                 self.hit("production-confirm", "ask", "fly deploy")
             elif name == "vercel" and any(a in ("--prod", "--production") for a in argv):
                 self.hit("production-confirm", "ask", "vercel --prod")
+
+    def tamper(self, name, argv, cwd):
+        for a in argv:
+            a = a[3:] if a.startswith("of=") else a
+            if a and not a.startswith("-") and GUARD_OWN.search(flat_path(posixpath.join(cwd or "/", a))):
+                self.hit("guard-tamper", "ask", "%s changes the guard's own hook files" % name)
+                return
 
     def ev_derived(self, a, n):
         return any(a == k or n == k or a.startswith(k + "/") or n.startswith(k + "/") for k in self.evpaths)
@@ -447,6 +539,15 @@ class Rules:
         for r in resolve_git_all(argv, call.env, self.git_alias):
             self.check_git_one(call, r)
 
+    def queue_runners(self, call, sub, args, cfg, cwd):
+        merged = {**env_cfg(call.env), **cfg}
+        shell_call = call if cwd == call.cwd else Call(call.name, call.argv, call.env, cwd, call.stdin, call.ev)
+        for text, targs in git_runners(sub, args, merged, call.env, STUBS):
+            key = (text, tuple(targs), cwd)
+            if key not in self.runner_seen and len(self.runner_seen) < 256:
+                self.runner_seen.add(key)
+                self.follow.append((text, targs, shell_call, cfg_env(call.env, cfg)))
+
     def check_git_one(self, call, r):
         argv = call.argv
         sub, args, cdir, cfg = r["sub"], r["args"], r["cdir"], r["cfg"]
@@ -456,6 +557,7 @@ class Rules:
         cwd = call.cwd
         for d in cdir:
             cwd = posixpath.normpath(posixpath.join(cwd, d)) if not d.startswith("/") else d
+        self.queue_runners(call, sub, args, cfg, cwd)
         if sub == "config":
             flags, vals, pos = parse_opts("config", args)
             writes = any(f in flags for f in ("--unset", "--unset-all", "--add", "--replace-all", "--edit", "-e"))
@@ -470,6 +572,8 @@ class Rules:
                 self.git_alias[pos[0].lower()[6:]] = pos[1]
             return
         if sub in ("commit", "push", "merge", "rebase", "am"):
+            if {**env_cfg(call.env), **cfg}.get("core.hookspath") in ("", "/dev/null"):
+                self.hit("no-verify", "deny", "git %s with core.hooksPath turned off skips hooks" % sub)
             flags, vals, pos = parse_opts(sub, args)
             if "--no-verify" in flags or (sub == "commit" and "-n" in flags):
                 self.hit("no-verify", "deny", "git %s skips hooks" % sub)
@@ -501,6 +605,11 @@ class Rules:
             self.check_branch(sub, args, cwd)
         elif sub in ("add", "stage"):
             self.check_add(args, cwd, call.stdin or "")
+        elif sub == "update-index" and any(a == "--add" or a.startswith("--cacheinfo") for a in args):
+            secret = self.ctx.g.SECRET_FILES
+            named = [a for a in args + (call.stdin or "").splitlines() if posixpath.basename(a.split(",")[-1]) in secret]
+            if named:
+                self.hit("secret-stage", "deny", "git update-index stages " + ", ".join(named[:3]))
         elif sub == "commit":
             flags, vals, pos = parse_opts("commit", args)
             for k, v in vals:

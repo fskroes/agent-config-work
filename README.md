@@ -50,7 +50,7 @@ flowchart LR
 | Part | What it does |
 |---|---|
 | Rules (`copilot-instructions.md`) | How to work: triage each task by size, one worktree and one branch per session, tests with each change, a cold critic pass on larger work, a PR at the end. |
-| Guard hook (`hooks/`) | Runs before each Bash, Edit and Write call. Refuses an edit in the shared checkout, a plain push to `main`, a force push without lease, `--no-verify`, staging a secret file and a new code comment. Asks before `git reset --hard`, `git clean -f` and `rm -rf`. It reads a Bash command like a shell does: it expands quotes, variables, command substitutions, functions, aliases, `eval`, `bash -c` and here-documents, then applies the rules to the commands that result. When it cannot parse a command, runs out of time or crashes, it asks if the text looks like a destructive or secret command. |
+| Guard hook (`hooks/`) | Runs before each Bash, Edit and Write call. Refuses an edit in the shared checkout, a plain push to `main`, a force push without lease, `--no-verify`, staging a secret file and a new code comment. Asks before `git reset --hard`, `git clean -f` and `rm -rf`. It reads a Bash command like a shell does: it expands quotes, variables, command substitutions, functions, aliases, `eval`, `bash -c`, here-documents, `xargs`, `find -exec`, git command runners (`rebase -x`, `-c alias.x=!...`, hooks config), inline `python -c`/`node -e`/`perl -e` scripts, Makefile recipes written in the same command, and `npm exec`/`uv run`/`parallel` wrappers, then applies the rules to the commands that result. When it cannot parse a command, runs out of time, crashes or cannot load its engine, it asks if the text looks like a destructive or secret command. It asks before an edit or command that changes the guard files or the hook registration (`guard-tamper`). |
 | Worktree scripts (`scripts/worktree-*.sh`) | Give each agent session its own git worktree and branch, so parallel sessions never edit the same files. |
 | Commit hooks (`scripts/repo_check.py`, `scripts/repo-hooks.sh`) | The same commit rules for every agent and every person, in each repo under `~/dev`. |
 | Skills (`skills/`) | `large-task`, `critic`, `verify-examples`, `background-job`, `show-me`, `reframe`. |
@@ -100,3 +100,5 @@ python3 -m tests.guard.latency                                  # p50, p90 and p
 ```
 
 The oracle runs each case in a jail with stub `git`, `gh`, `rm` and others on `PATH`. A case that really expands to a violation while the guard prints nothing is a bypass.
+
+The oracle has no `python3`, `perl`, `node` or `make` on its `PATH`, so it cannot score what those tools run. The unit table covers them. The guard does not read script or Makefile files that are only on disk, a script that is decoded or piped in at run time, or `npm run <script>`.

@@ -80,6 +80,11 @@ class GuardCtx:
     def production(self, argv, stdin):
         return self.g.production_op(list(argv), stdin)
 
+    def heavy(self, argv):
+        if not os.path.isfile(self.g.CAPPED_RUN_PATH):
+            return None
+        return self.g.heavy_run(list(argv))
+
     def staged(self, cwd, args, dynamic):
         return self.g.staged_secrets(cwd, list(args), dynamic)
 

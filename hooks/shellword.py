@@ -3,7 +3,7 @@ import posixpath
 import re
 import lazyre
 
-from shellexpand import DEFAULT_IFS, MAXALT, OPAQUE, Arith, ArithUnknown, ExpandError, glob_match, glob_to_re, has_glob, norm_path
+from shellexpand import DEFAULT_IFS, MAXALT, OPAQUE, Arith, ArithUnknown, ExitShell, ExpandError, glob_match, glob_to_re, has_glob, norm_path
 from shellparse import Parser, ansi_c
 
 CAP = 64
@@ -682,6 +682,8 @@ class Expander:
             if empty:
                 return [("s", "", True)]
             return [("s", x, True) for x in self.word_str(args[0], st)]
+        if base == "?" and empty:
+            raise ExitShell(1)
         return [v]
 
     def op_string(self, op, args, v, name, sub, st):

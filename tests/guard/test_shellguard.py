@@ -214,6 +214,57 @@ CASES = [
     ("declare -A m=([git]=1); for k in \"${!m[@]}\"; do $k commit -n -m x; done", "no-verify"),
     ("a=(git status); for i in \"${!a[@]}\"; do ${a[0]} commit -n -m x; done", "no-verify"),
     ("for k in \"${!u[@]}\"; do git commit -n -m x; done", None),
+    ("rm -rf -- \"${BUILD_DIR:?}/\"", None),
+    ("rsync -a src/ \"${DEST:?}/\"", None),
+    ("rm -rf \"${X:?m}\"/*", None),
+    ("X=; rm -rf \"${X:-}/\"", "empty-var-path"),
+    ("rm \"$HOME/.local/share/agent-config-work/rendered/hooks/shellwatch.py\"", "guard-tamper"),
+    ("cd ~/.copilot/hooks; truncate -s0 shellwatch.py", "guard-tamper"),
+    ("printf x > ~/.copilot/hooks/guard.py", "guard-tamper"),
+    ("cat ~/.copilot/hooks/guard.py > out.txt", None),
+    ("git rebase -x 'git commit -n -m x' main", "no-verify"),
+    ("git rebase --exec 'make lint' main", None),
+    ("git bisect run git push -f origin x", "force-push"),
+    ("git submodule foreach 'git push -f origin x'", "force-push"),
+    ("git submodule foreach git pull", None),
+    ("git filter-branch --tree-filter 'git commit -n -m x' HEAD", "no-verify"),
+    ("git -c core.pager='git push -f origin x' log", "force-push"),
+    ("git -c core.sshCommand='git commit -n' fetch", "no-verify"),
+    ("GIT_EDITOR='git commit -n -m x' git commit", "no-verify"),
+    ("GIT_EDITOR=true git rebase -i main", None),
+    ("git fetch --upload-pack='git push -f origin x' origin", "force-push"),
+    ("git -c core.hooksPath=/dev/null commit -m x", "no-verify"),
+    ("git -c core.hooksPath=.githooks commit -m x", None),
+    ("git update-index --add .env", "secret-stage"),
+    ("echo .env | git update-index --add --stdin", "secret-stage"),
+    ("git update-index --refresh", None),
+    ("python3 -c 'import os; os.system(\"git push -f origin x\")'", "force-push"),
+    ("python3 -c 'import subprocess; subprocess.run([\"git\", \"commit\", \"-n\"])'", "no-verify"),
+    ("python3 -c 'print(\"git push -f origin x is denied\")'", None),
+    ("python3 -c 'import subprocess; subprocess.run([\"git\", \"status\"])'", None),
+    ("node -e 'require(\"child_process\").execSync(\"git commit -n -m x\")'", "no-verify"),
+    ("perl -e 'system(\"git\", \"push\", \"-f\", \"origin\", \"x\")'", "force-push"),
+    ("ruby -e 'system(%w[git commit -n])'", "no-verify"),
+    ("php -r 'shell_exec(\"git push -f origin x\");'", "force-push"),
+    ("osascript -e 'do shell script \"git commit -n\"'", "no-verify"),
+    ("python3 - <<'EOF'\nimport os\nos.system('git push -f origin x')\nEOF", "force-push"),
+    ("printf 'import os\\nos.system(\"git commit -n\")\\n' > t.py; python3 t.py", "no-verify"),
+    ("printf 't:\\n\\tgit commit -n -m x\\n' > Makefile; make t", "no-verify"),
+    ("printf 'V=git\\nall: b\\nb:\\n\\t@$(V) push -f origin x\\n' > m.mk; make -f m.mk", "force-push"),
+    ("printf 'a:\\n\\techo ok\\nb:\\n\\tgit commit -n\\n' > Makefile; make a", None),
+    ("make -n test", None),
+    ("npm exec -- git push -f origin x", "force-push"),
+    ("uv run --with rich git commit -n", "no-verify"),
+    ("uv run pytest -q", None),
+    ("V=$(python3 -c 'print(3)') && npx -y prettier@${V#^} --write a.md", None),
+    ("parallel ::: 'git push -f origin x'", "force-push"),
+    ("parallel git commit -n -m {} ::: a b", "no-verify"),
+    ("parallel -j4 echo ::: a b", None),
+    ("npx -y git commit -n", "no-verify"),
+    ("echo 'exec git push -f origin x' | tclsh", "force-push"),
+    ("python3 -c \"import shutil,os; shutil.rmtree(os.path.expanduser('~'))\"", "destructive"),
+    ("python3 -c \"import shutil,os; shutil.rmtree(os.path.expanduser('~/build/x'))\"", None),
+    ("python3 -c \"import os; os.system('g'+'it pu'+'sh -f origin x')\"", "force-push"),
 ]
 
 
@@ -243,6 +294,18 @@ class Interpreter(unittest.TestCase):
                     self.assertFalse(rules, rules)
                 else:
                     self.assertIn(rule, rules)
+
+    def test_unbounded_test_reaches_through_expansion(self):
+        original = guard.CAPPED_RUN_PATH
+        guard.CAPPED_RUN_PATH = os.path.abspath(__file__)
+        try:
+            for cmd, rule in (("echo test | xargs make", "unbounded-test"), ("T=test; make $T", "unbounded-test"),
+                              ("python3 capped_run.py -- swift test", None)):
+                with self.subTest(cmd=cmd):
+                    rules = {h[0] for h in self.analyze(cmd).hits}
+                    self.assertEqual(rule in rules, rule is not None, rules)
+        finally:
+            guard.CAPPED_RUN_PATH = original
 
 
 class FailClosed(unittest.TestCase):
@@ -287,6 +350,23 @@ class FailClosed(unittest.TestCase):
         for word in ("make test", "swift test", "xcodebuild build"):
             with self.subTest(word=word):
                 self.assertIsNotNone(shellwatch.scan(word))
+
+    def test_missing_shell_module_asks_instead_of_allowing(self):
+        import shutil
+        copy = os.path.join(tempfile.mkdtemp(prefix="guard-unit-hooks-"), "hooks")
+        shutil.copytree(HOOKS, copy, ignore=shutil.ignore_patterns("__pycache__"))
+        os.remove(os.path.join(copy, "shellwatch.py"))
+        payload = '{"tool_name": "bash", "tool_input": {"command": "git status"}}'
+        env = dict(os.environ, HOME=tempfile.mkdtemp(prefix="guard-unit-home-"))
+        proc = subprocess.run([sys.executable, os.path.join(copy, "guard_main.py"), "--format", "copilot"],
+                              input=payload.encode(), capture_output=True, env=env, timeout=30)
+        self.assertIn("fail-closed", proc.stdout.decode())
+
+    def test_edit_tool_asks_before_changing_the_installed_guard(self):
+        for path in ("~/.copilot/hooks/shellwatch.py", "~/.local/share/agent-config-work/rendered/hooks/guard.py"):
+            with self.subTest(path=path):
+                r = guard.check_edit(path)
+                self.assertEqual(r["hookSpecificOutput"]["permissionDecision"], "ask")
 
 
 class HookRegistration(unittest.TestCase):

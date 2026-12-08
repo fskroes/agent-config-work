@@ -119,6 +119,8 @@ def collect(rfd, pid, budget):
 
 
 def run(g, cmd, cwd):
+    if isinstance(cmd, (list, tuple)):
+        cmd = " ".join(str(part) for part in cmd)
     if not isinstance(cmd, str):
         cmd = str(cmd)
     cmd = cmd.replace("\x00", "")

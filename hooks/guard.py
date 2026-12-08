@@ -2,8 +2,10 @@
 RULES = """PreToolUse guard: the CLAUDE.md rules that a machine can check.
 
 Reads the hook payload on stdin. Prints a deny or ask decision as JSON, or
-nothing to allow. Any internal error allows the call: a broken guard must never
-lock every session out of its tools. Each deny and ask also adds one line to
+nothing to allow. An internal error allows the call, except for a Bash command
+whose text names a destructive or secret operation: there the watchdog in
+shellwatch.py asks. A broken guard must never lock every session out of its
+tools. Each deny and ask also adds one line to
 DECISION_LOG (rule id, decision, tool, agent, repo; never the command text).
 
 `--format copilot` prints the decision the way GitHub Copilot CLI reads it: the
@@ -73,6 +75,8 @@ Rules (each one names the CLAUDE.md section it enforces):
                     goes in the commit message and a rule becomes a check   ("Scope", "Tests and evals")
   sudo              Bash that runs sudo, also behind env, command, xargs, bash -c and eval -> ask: Fernando
                     runs it                                                   ("After every task")
+  guard-tamper      an Edit, Write or Bash that changes the installed guard files or the hook
+                    registration (guard.json) -> ask: the source changes in the repo   ("Safety")
   base64            Bash that prints base64 text: base64 or openssl base64 as the last stage of a pipeline,
                     or piped only into head, tail, cat, tr, fold, cut or a grep that prints lines, also in a
                     heredoc a shell runs; with no decode flag, no output redirect and no -o/-out/--output
@@ -173,6 +177,7 @@ UNBOUNDED_MSG = ("unbounded-test: run heavy tests and builds through the memory 
                  "Two parallel runs without the cap can use all the memory of the machine."
                  )
 SECRET_REF = lazyre.compile(r"claude-secret|\bSECRET_KEYCHAIN\b|\bdump-keychain\b")
+GUARD_OWN = lazyre.compile(r"(?:^|/)(?:\.copilot/hooks|\.local/share/agent-config-work/rendered[^/]*/hooks)(?:/|$)")
 SECRET_MSG = ("secret-read: the claude-secret Keychain items hold values Fernando typed on a phone; they must never reach the "
               "transcript. Use: python3 ~/.claude/scripts/secret.py run NAME -- <command> (NAME becomes an env var, "
               "output is redacted), or secret.py list for the names. To get a new one: secret.py ask NAME --why '...'")
@@ -408,6 +413,9 @@ def check_edit(path, cwd=None):
         return decide("deny", CHANGES_LOG_MSG)
     if SECRET_REF.search(absp):
         return decide("deny", SECRET_MSG)
+    if GUARD_OWN.search(absp):
+        return decide("ask", "guard-tamper: this file is part of the installed guard. Change the source in the repo and "
+                             "re-run install.sh. Confirm with Fernando.")
     if absp.startswith(LIVE_EDIT_ROOTS) or is_scratch_path(absp):
         return None
     in_repo, solo, shared = repo_state(absp)
@@ -1387,6 +1395,8 @@ def heavy_run(toks):
     if head == "xcodebuild" and XCODEBUILD_HEAVY & set(args):
         return " ".join(toks)
     if head in ("make", "gmake"):
+        if any(a in ("-n", "--dry-run", "--just-print", "--recon") for a in args):
+            return None
         targets, skip = [], False
         for a in args:
             if skip:
@@ -2386,13 +2396,18 @@ def for_antigravity(r):
 
 
 def fail_closed(raw, tool):
+    if tool and tool not in ("Bash", "bash"):
+        return None
     try:
         import shellwatch
-        if tool and tool not in ("Bash", "bash"):
-            return None
+    except Exception:
+        return decide("ask", "fail-closed: the guard cannot load its shell modules, so it cannot judge this command. "
+                             "Reinstall the hooks (make bootstrap) and confirm with Fernando.")
+    try:
         return shellwatch.scan_decision(sys.modules[__name__], raw, "the hook hit an internal error")
     except Exception:
-        return None
+        return decide("ask", "fail-closed: the guard hit an internal error and could not judge this command. "
+                             "Confirm with Fernando.")
 
 
 def main(argv=None):
