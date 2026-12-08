@@ -281,7 +281,7 @@ class Builtins:
             if n in st.arr:
                 a = st.arr[n]
                 keys = sorted(a, key=lambda k: (0, int(k)) if k.isdigit() else (1, k))
-                body = " ".join("[%s]=%s" % (k, dq(a[k])) for k in keys)
+                body = " ".join("[%s]=%s" % (k, dq(OPAQUE if isinstance(a[k], tuple) else a[k])) for k in keys)
                 alts = ["declare -a %s='(%s)'\n" % (n, body.replace("'", "'\\''"))]
             elif n in st.v:
                 flag = "-x" if n in st.exp else "--"
@@ -304,6 +304,7 @@ class Builtins:
             if funcs:
                 st.funcs.pop(a, None)
                 st.fsrc.pop(a, None)
+                st.fextra.pop(a, None)
                 continue
             if a in st.ro:
                 continue
@@ -607,8 +608,10 @@ class Builtins:
     def b_hash(self, rest, revs, penv, st, inp, depth):
         if rest[:1] == ["-r"]:
             st.hashed.clear()
+            st.hextra.clear()
         elif rest[:1] == ["-p"] and len(rest) >= 3 and rest[1]:
             st.hashed[rest[2]] = rest[1]
+            st.hextra.pop(rest[2], None)
         st.status = True
         return [""]
 
@@ -627,14 +630,17 @@ class Builtins:
             name, eq, val = a.partition("=")
             if eq and not name.startswith("-"):
                 st.aliases[name] = val
+                st.aextra.pop(name, None)
         st.status = True
         return [""]
 
     def b_unalias(self, rest, revs, penv, st, inp, depth):
         if "-a" in rest:
             st.aliases.clear()
+            st.aextra.clear()
         for a in rest:
             st.aliases.pop(a, None)
+            st.aextra.pop(a, None)
         st.status = True
         return [""]
 
@@ -646,7 +652,7 @@ class Builtins:
                     st.traps.pop(s.upper(), None)
             elif a[0]:
                 for s in a[1:]:
-                    st.traps[s.upper()] = a[0]
+                    st.traps[s.upper()] = (a[0],)
         st.status = True
         return [""]
 
@@ -666,29 +672,32 @@ class Builtins:
             st.status = saved
 
     def fire_trap(self, st, sig, cmd=None):
-        text = st.traps.get(sig)
-        if not text or sig in self.firing:
+        texts = st.traps.get(sig)
+        if not texts or sig in self.firing:
             return
         if cmd is not None:
             st.v["BASH_COMMAND"] = (cmd,)
         saved = st.status
         self.firing.add(sig)
         try:
-            self.run_script(text, st, None)
-        except (ExitShell, ReturnFn, LoopCtl):
-            pass
+            for text in texts:
+                try:
+                    self.run_script(text, st, None)
+                except (ExitShell, ReturnFn, LoopCtl):
+                    pass
         finally:
             self.firing.discard(sig)
             st.status = saved
 
     def run_traps(self, st):
         traps, st.traps = st.traps, {}
-        for sig, text in traps.items():
-            f = st.fork()
-            try:
-                self.run_script(text, f, None)
-            except (ExitShell, ReturnFn, LoopCtl):
-                pass
+        for sig, texts in traps.items():
+            for text in texts:
+                f = st.fork()
+                try:
+                    self.run_script(text, f, None)
+                except (ExitShell, ReturnFn, LoopCtl):
+                    pass
 
     def plain_inner(self, rest, revs, k, penv, st, inp, depth):
         if k >= len(rest):

@@ -162,6 +162,7 @@ class Interp(Expander, Builtins):
         n.v["PWD"] = (st.cwd,)
         n.exp = set(n.v)
         n.funcs = dict(st.funcs)
+        n.fextra = dict(st.fextra)
         n.opts = {o for o in st.opts if o.startswith("shopt:")}
         return n
 
@@ -322,11 +323,11 @@ class Interp(Expander, Builtins):
             return self.run_nodes(nodes, st, inp)
         finally:
             if args is not None:
-                st.pos = saved
+                st.restore_pos(saved)
 
     def run_nodes(self, nodes, st, inp):
         outs = [""]
-        for n in nodes:
+        for k, n in enumerate(nodes):
             if st.traps and n[0] in ("for", "case", "arith", "dbr"):
                 self.fire_trap(st, "DEBUG", "")
             try:
@@ -341,7 +342,29 @@ class Interp(Expander, Builtins):
             outs = cat(outs, o)
             if st.traps and st.status is not True:
                 self.fire_trap(st, "ERR")
+            if st.cwdx and k + 1 < len(nodes):
+                try:
+                    return cat(outs, self.split_cwd(nodes[k + 1:], st, inp))
+                except (ExitShell, ReturnFn, LoopCtl) as e:
+                    e.out = cat(outs, getattr(e, "out", [""]))
+                    raise
         return outs
+
+    def split_cwd(self, rest, st, inp, cont=None):
+        if st.cwdov:
+            self.incomplete = True
+        pairs = [(st.cwd, st.oldpwd, tuple(st.pos))] + list(st.cwdx)
+
+        def branch(pair):
+            def go(f):
+                f.cwd, f.oldpwd, pos = pair
+                f.pos = list(pos)
+                f.cwdx = ()
+                return cont(f) if cont else self.run_nodes(rest, f, inp)
+
+            return go
+
+        return self.alts_run(st, [branch(p) for p in pairs])
 
     def emit_file(self, tgt, outs, st):
         if len(outs) == 1:
@@ -436,6 +459,8 @@ class Interp(Expander, Builtins):
     def chain_rest(self, ops, items, i, st, inp):
         outs = [""]
         while i < len(ops):
+            if st.cwdx:
+                return cat(outs, self.split_cwd(None, st, inp, lambda f: self.chain_rest(ops, items, i, f, inp)))
             run_when = ops[i] == "and"
             s = st.status
             if s is None:
@@ -498,6 +523,7 @@ class Interp(Expander, Builtins):
     def n_func(self, node, st, inp):
         st.funcs[node[1]] = node[2]
         st.fsrc[node[1]] = node[3]
+        st.fextra.pop(node[1], None)
         st.status = True
         return [""]
 
@@ -852,23 +878,18 @@ class Interp(Expander, Builtins):
             self.incomplete = True
             return [OPAQUE]
         if skip < 1 and name in st.aliases:
-            text = st.aliases[name]
-            if text.strip():
+            texts = (st.aliases[name],) + st.aextra.get(name, ())
+            fns = []
+            for text in texts:
+                if not text.strip():
+                    continue
                 used, words = [name], list(rest)
                 while text[-1:] in (" ", "\t") and words and words[0] in st.aliases and words[0] not in used:
                     used.append(words[0])
                     text += st.aliases[words.pop(0)]
                 script = text + " " + " ".join(shquote(a) for a in words)
-
-                def aliased(f):
-                    saved = {u: f.aliases.pop(u) for u in used}
-                    try:
-                        return self.run_script(script, f, inp)
-                    finally:
-                        f.aliases.update(saved)
-
-                if name not in st.funcs and name not in BUILTINS and name not in WRAPPERS and name not in SHELLS and name not in STUBS:
-                    return aliased(st)
+                fns.append(self.alias_runner(script, used, inp))
+            if fns:
                 start = inp.pos if inp is not None else 0
 
                 def plain(f):
@@ -876,12 +897,44 @@ class Interp(Expander, Builtins):
                         inp.pos = start
                     return self.exec_cmd(argv, evs, penv, f, inp, depth, assigns, 1)
 
-                return self.alts_run(st, [aliased, plain])
+                if name not in st.funcs and name not in BUILTINS and name not in WRAPPERS and name not in SHELLS and name not in STUBS:
+                    return fns[0](st) if len(fns) == 1 else self.alts_run(st, fns)
+                return self.alts_run(st, fns + [plain])
         if skip < 2 and name in st.funcs:
+            alts = st.fextra.get(name)
+            if alts:
+                return self.alts_run(st, [self.func_runner(name, d, rest, inp, penv) for d in (st.funcs[name],) + alts])
             return self.call_func(name, rest, st, inp, penv)
         if "/" in name:
             return self.exec_path(name, rest, revs, penv, st, inp, depth, assigns)
         return self.exec_named(name, rest, revs, penv, st, inp, depth, assigns, skip)
+
+    def alias_runner(self, script, used, inp):
+        def aliased(f):
+            saved = {u: f.aliases.pop(u) for u in used if u in f.aliases}
+            try:
+                return self.run_script(script, f, inp)
+            finally:
+                f.aliases.update(saved)
+
+        return aliased
+
+    def hash_runner(self, name, target, rest, revs, penv, inp, depth, assigns):
+        def run(f):
+            f.hashed = {k: v for k, v in f.hashed.items() if k != name}
+            f.hextra = {k: v for k, v in f.hextra.items() if k != name}
+            return self.exec_cmd([target] + list(rest), [target] + list(revs), penv, f, inp, depth + 1, assigns, 2)
+
+        return run
+
+    def func_runner(self, name, node, rest, inp, penv):
+        def call(f):
+            f.funcs = dict(f.funcs)
+            f.funcs[name] = node
+            f.fextra = {k: v for k, v in f.fextra.items() if k != name}
+            return self.call_func(name, rest, f, inp, penv)
+
+        return call
 
     def exec_named(self, name, rest, revs, penv, st, inp, depth, assigns=None, skip=0):
         b = BUILTINS.get(name)
@@ -892,7 +945,10 @@ class Interp(Expander, Builtins):
             return getattr(self, w)(rest, revs, penv, st, inp, depth)
         target = st.hashed.get(name)
         if target is not None and target != name:
-            return self.exec_cmd([target] + list(rest), [target] + list(revs), penv, st, inp, depth + 1, assigns, 2)
+            targets = [target] + [t for t in st.hextra.get(name, ()) if t != target]
+            if len(targets) == 1:
+                return self.exec_cmd([target] + list(rest), [target] + list(revs), penv, st, inp, depth + 1, assigns, 2)
+            return self.alts_run(st, [self.hash_runner(name, t, rest, revs, penv, inp, depth, assigns) for t in targets])
         if name in SHELLS:
             return self.shell_cmd(name, rest, penv, st, inp, depth)
         if name in STUBS:
@@ -974,7 +1030,8 @@ class Interp(Expander, Builtins):
             if k not in skip and self.base_env.get(k) != vals[0]:
                 values.extend(vals)
         for a in st.arr.values():
-            values.extend(a.values())
+            for x in a.values():
+                values.extend(x if isinstance(x, tuple) else (x,))
         values.extend(st.pos)
         return "\n".join(parts), [v.split(None, 1)[0] for v in values if v.strip()]
 
@@ -1027,7 +1084,7 @@ class Interp(Expander, Builtins):
                     st.v.pop(k, None)
                 else:
                     st.v[k] = v
-            st.pos = saved_pos
+            st.restore_pos(saved_pos)
 
     def exec_path(self, name, rest, revs, penv, st, inp, depth, assigns=None):
         p = self.norm(name, st)

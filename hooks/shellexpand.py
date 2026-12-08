@@ -4,6 +4,7 @@ import re
 
 OPAQUE = "\ue000"
 MAXALT = 48
+MAXCWD = 8
 MAXFIELDS = 2000
 DEFAULT_IFS = " \t\n"
 
@@ -65,14 +66,20 @@ class St:
         self.assoc = set()
         self.exp = {"HOME", "PWD"}
         self.ro = set()
+        self.roany = set()
         self.retok = 0
         self.fstack = []
         self.hashed = {}
         self.funcs = {}
         self.fsrc = {}
         self.aliases = {}
+        self.fextra = {}
+        self.aextra = {}
+        self.hextra = {}
         self.cwd = cwd
         self.oldpwd = cwd
+        self.cwdx = ()
+        self.cwdov = False
         self.pos = []
         self.arg0 = "bash"
         self.files = {}
@@ -92,13 +99,18 @@ class St:
         n.assoc = set(self.assoc)
         n.exp = set(self.exp)
         n.ro = set(self.ro)
+        n.roany = set(self.roany)
         n.retok = self.retok
         n.fstack = list(self.fstack)
         n.hashed = dict(self.hashed)
         n.funcs = dict(self.funcs)
         n.fsrc = dict(self.fsrc)
         n.aliases = dict(self.aliases)
+        n.fextra = dict(self.fextra)
+        n.aextra = dict(self.aextra)
+        n.hextra = dict(self.hextra)
         n.cwd, n.oldpwd = self.cwd, self.oldpwd
+        n.cwdx, n.cwdov = self.cwdx, self.cwdov
         n.pos = list(self.pos)
         n.arg0 = self.arg0
         n.files = dict(self.files)
@@ -128,36 +140,97 @@ class St:
                 self.v[name] = tuple(alts[:MAXALT])
         for f in forks:
             for k, v in f.arr.items():
-                self.arr.setdefault(k, dict(v)).update(v)
+                cur = self.arr.setdefault(k, dict(v))
+                for i, x in v.items():
+                    c = cur.get(i, x)
+                    if c == x:
+                        cur[i] = x
+                        continue
+                    alts = list(c) if isinstance(c, tuple) else [c]
+                    alts += [y for y in (x if isinstance(x, tuple) else (x,)) if y not in alts]
+                    cur[i] = tuple(alts[:MAXALT])
             self.assoc |= f.assoc
             self.exp |= f.exp
-            self.ro |= f.ro
-            self.hashed.update(f.hashed)
-            self.funcs.update(f.funcs)
-            self.fsrc.update(f.fsrc)
-            self.aliases.update(f.aliases)
+            self.merge_hashed(f)
+            self.merge_defs(self.aliases, self.aextra, f.aliases, f.aextra)
+            self.merge_defs(self.funcs, self.fextra, f.funcs, f.fextra, self.fsrc, f.fsrc)
             self.files.update(f.files)
             self.dirs |= f.dirs
             self.procs.update(f.procs)
-            self.traps.update(f.traps)
+            for k, v in f.traps.items():
+                cur = self.traps.get(k, ())
+                self.traps[k] = cur + tuple(t for t in v if t not in cur)
             self.opts |= f.opts
             for k, v in f.ifds.items():
                 cur = self.ifds.get(k)
                 self.ifds[k] = v if cur is None else cur + [t for t in v if t not in cur]
+        pairs = [(self.cwd, self.oldpwd, tuple(self.pos))] + list(self.cwdx)
+        for f in forks:
+            pairs += [(f.cwd, f.oldpwd, tuple(f.pos))] + list(f.cwdx)
+        pairs = list(dict.fromkeys(pairs))
+        self.cwd, self.oldpwd, pos = pairs[0]
+        self.pos = list(pos)
+        self.cwdx = tuple(pairs[1:MAXCWD])
+        self.cwdov = self.cwdov or len(pairs) > MAXCWD or any(f.cwdov for f in forks)
+        parts = [self] + forks
+        self.roany = set().union(*(p.roany | p.ro for p in parts))
+        self.ro = set.intersection(*(p.ro for p in parts))
         statuses = {s.status for s in [self] + forks}
         self.status = statuses.pop() if len(statuses) == 1 else None
+
+    def merge_hashed(self, f):
+        for name in set(self.hashed) | set(f.hashed):
+            alts = [self.hashed.get(name, name)] + list(self.hextra.get(name, ()))
+            alts += [f.hashed.get(name, name)] + list(f.hextra.get(name, ()))
+            alts = sorted(dict.fromkeys(alts), key=lambda t: t == name)
+            if alts == [name]:
+                self.hashed.pop(name, None)
+                self.hextra.pop(name, None)
+                continue
+            self.hashed[name] = alts[0]
+            if len(alts) > 1:
+                self.hextra[name] = tuple(alts[1:])
+            else:
+                self.hextra.pop(name, None)
+
+    @staticmethod
+    def merge_defs(cur, extra, other, other_extra, cur_src=None, other_src=None):
+        for name, val in other.items():
+            if name not in cur:
+                cur[name] = val
+                if cur_src is not None and name in other_src:
+                    cur_src[name] = other_src[name]
+            elif cur[name] != val:
+                lst = list(extra.get(name, ()))
+                if val not in lst:
+                    lst.append(val)
+                extra[name] = tuple(lst)
+        for name, vals in other_extra.items():
+            lst = list(extra.get(name, ()))
+            lst.extend(v for v in vals if v not in lst and v != cur.get(name))
+            if lst:
+                extra[name] = tuple(lst)
 
     def get(self, name):
         if name in self.v:
             return self.v[name]
         a = self.arr.get(name)
         if a is not None and "0" in a:
-            return (a["0"],)
+            return a["0"] if isinstance(a["0"], tuple) else (a["0"],)
         return None
+
+    def restore_pos(self, saved):
+        self.pos = saved
+        if self.cwdx:
+            alts = dict.fromkeys((c, o, tuple(saved)) for c, o, _ in self.cwdx)
+            primary = (self.cwd, self.oldpwd, tuple(saved))
+            self.cwdx = tuple(a for a in alts if a != primary)
 
     def setv(self, name, alts):
         if name in self.ro:
             return
+        if name in self.roany:
+            alts = list(self.v.get(name, ())) + [a for a in alts if a not in self.v.get(name, ())]
         if len(alts) > MAXALT:
             alts = alts[:MAXALT]
         self.v[name] = tuple(alts)

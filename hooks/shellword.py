@@ -519,6 +519,16 @@ class Expander:
         return [a[k] for k in self.arr_keys(a)]
 
     @staticmethod
+    def array_variants(items):
+        variants = [[]]
+        for it in items:
+            alts = it if isinstance(it, tuple) else (it,)
+            if len(variants) * len(alts) > MAXALT:
+                alts = (OPAQUE,)
+            variants = [v + [x] for v in variants for x in alts]
+        return variants
+
+    @staticmethod
     def arr_keys(a):
         def key(k):
             try:
@@ -551,7 +561,7 @@ class Expander:
             return outs or [("s", "", False)]
         if sub is not None:
             if sub in ("@", "*"):
-                return [(sub, self.array_items(name, st), True)]
+                return [(sub, v, True) for v in self.array_variants(self.array_items(name, st))]
             if name in st.assoc:
                 key = self.sub_key(sub, st)
             else:
@@ -571,7 +581,8 @@ class Expander:
                     idx = len(ks) + int(key)
                     key = ks[idx] if 0 <= idx < len(ks) else "\0"
                 if key in a:
-                    return [("s", a[key], True)]
+                    el = a[key]
+                    return [("s", x, True) for x in (el if isinstance(el, tuple) else (el,))]
                 return [("s", "", False)]
             if name in VOLATILE_ARRAYS:
                 return [("s", OPAQUE, True)]
