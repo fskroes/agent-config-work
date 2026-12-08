@@ -40,7 +40,7 @@ def run_regex(ctx, term):
         if ctx == "w":
             rx = re.compile(r"[^ \t\n|&;()<>\\'\"$`~]+")
         elif ctx == "p":
-            rx = re.compile("[^\\\\'\"$`" + re.escape(term) + "]+")
+            rx = re.compile("[^\\\\'\"$`~" + re.escape(term) + "]+")
         elif ctx == "d":
             rx = re.compile('[^\\\\$`"' + re.escape(term.replace('"', "")) + "]+")
         else:
@@ -97,6 +97,18 @@ def ansi_c(text):
     if cut >= 0:
         out = out[:cut]
     return bytes(out).decode("utf-8", "surrogateescape")
+
+
+def decl_tilde(word):
+    first = word[0] if word else None
+    if first is None or first[0] != "t" or first[2]:
+        return word
+    m = ASSIGN_RE.match(first[1])
+    if not m:
+        return word
+    rest = first[1][m.end():]
+    value = ([("t", rest, False)] if rest else []) + list(word[1:])
+    return [("t", first[1][:m.end()], False)] + Parser.assign_tilde(value)
 
 
 class Parser:
@@ -545,7 +557,7 @@ class Parser:
         return ("dbr", words)
 
     def parse_simple(self):
-        assigns, words, redirs = [], [], []
+        assigns, words, redirs, raws = [], [], [], []
         first_plain = None
         while True:
             t = self.peek()
@@ -563,9 +575,11 @@ class Parser:
                 if a is not None:
                     self.take()
                     assigns.append(a)
+                    raws.append(t[2])
                     continue
             self.take()
             words.append(t[1])
+            raws.append(t[2])
             if len(words) == 1:
                 first_plain = self.plain(t)
                 t2 = self.peek()
@@ -580,7 +594,7 @@ class Parser:
                     raise ParseError("function def")
         if not words and not assigns and not redirs:
             raise ParseError("empty command")
-        return ("s", assigns, words, redirs)
+        return ("s", assigns, words, redirs, " ".join(raws))
 
     def as_assign(self, parts):
         if not parts:

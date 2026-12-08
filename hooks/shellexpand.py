@@ -60,6 +60,10 @@ class St:
         self.arr = {}
         self.assoc = set()
         self.exp = {"HOME", "PWD"}
+        self.ro = set()
+        self.retok = 0
+        self.fstack = []
+        self.hashed = {}
         self.funcs = {}
         self.aliases = {}
         self.cwd = cwd
@@ -82,6 +86,10 @@ class St:
         n.arr = {k: dict(v) for k, v in self.arr.items()}
         n.assoc = set(self.assoc)
         n.exp = set(self.exp)
+        n.ro = set(self.ro)
+        n.retok = self.retok
+        n.fstack = list(self.fstack)
+        n.hashed = dict(self.hashed)
         n.funcs = dict(self.funcs)
         n.aliases = dict(self.aliases)
         n.cwd, n.oldpwd = self.cwd, self.oldpwd
@@ -117,6 +125,8 @@ class St:
                 self.arr.setdefault(k, dict(v)).update(v)
             self.assoc |= f.assoc
             self.exp |= f.exp
+            self.ro |= f.ro
+            self.hashed.update(f.hashed)
             self.funcs.update(f.funcs)
             self.aliases.update(f.aliases)
             self.files.update(f.files)
@@ -139,12 +149,14 @@ class St:
         return None
 
     def setv(self, name, alts):
+        if name in self.ro:
+            return
         if len(alts) > MAXALT:
             alts = alts[:MAXALT]
         self.v[name] = tuple(alts)
 
 
-def glob_to_re(pat, anchored=True):
+def glob_to_re(pat, anchored=True, nocase=False):
     out = []
     i, n = 0, len(pat)
     while i < n:
@@ -178,12 +190,13 @@ def glob_to_re(pat, anchored=True):
             out.append(re.escape(c))
         i += 1
     body = "".join(out)
-    return re.compile("(?s)^" + body + "$" if anchored else "(?s)" + body)
+    flags = "(?si)" if nocase else "(?s)"
+    return re.compile(flags + "^" + body + "$" if anchored else flags + body)
 
 
-def glob_match(pat, text):
+def glob_match(pat, text, nocase=False):
     try:
-        return glob_to_re(pat).match(text) is not None
+        return glob_to_re(pat, nocase=nocase).match(text) is not None
     except re.error:
         return pat == text
 

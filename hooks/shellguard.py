@@ -8,10 +8,10 @@ from shellbuiltin import Builtins, BUILTINS, WRAPPERS, SHELLS
 from shellcall import Call, MAX_ALTS, MAX_OUT, cat, union
 from shellexpand import (OPAQUE, MAXALT, Abort, Budget, ExitShell, Inp, LoopCtl, ReturnFn, St, glob_match, has_glob,
                          norm_path)
-from shellparse import Deadline, ParseError, parse
+from shellparse import Deadline, ParseError, decl_tilde, parse
 from shellrules import Rules, resolve_git
 from shellutils import INERT_OUT, util
-from shellword import Expander, dedupe, shquote
+from shellword import Expander, dedupe, reduce_values, shquote
 
 STUBS = frozenset(("git", "gh", "rm", "rsync", "cp", "mv", "ssh", "scp", "kubectl", "security", "wrangler", "sudo", "fly",
                    "flyctl", "vercel", "docker", "systemctl", "launchctl", "pm2", "swift", "xcodebuild", "make", "mini",
@@ -325,8 +325,8 @@ class Interp(Expander, Builtins):
     def run_nodes(self, nodes, st, inp):
         outs = [""]
         for n in nodes:
-            if st.traps:
-                self.fire_trap(st, "DEBUG")
+            if st.traps and n[0] in ("for", "case", "arith", "dbr"):
+                self.fire_trap(st, "DEBUG", "")
             try:
                 o = self.run_node(n, st, inp)
             except (ExitShell, ReturnFn, LoopCtl) as e:
@@ -613,8 +613,10 @@ class Interp(Expander, Builtins):
                     if e.kind == "break":
                         return outs
             if rest:
-                self.incomplete = True
-                st.setv(name, tuple(dedupe([v for v, ev in rest])[:MAXALT]))
+                vals = reduce_values(dedupe([v for v, ev in rest]))
+                if len(vals) > MAXALT:
+                    self.incomplete = True
+                st.setv(name, tuple(vals[:MAXALT]))
                 outs = cat(outs, self.run_nodes(body, st, inp))
         except LoopCtl as e:
             outs = cat(outs, getattr(e, "out", [""]))
@@ -657,7 +659,7 @@ class Interp(Expander, Builtins):
             if not hit:
                 for p in pats:
                     for ps in self.word_pat(p, st):
-                        if glob_match(ps, subject):
+                        if glob_match(ps, subject, "shopt:nocasematch" in st.opts):
                             hit = True
             if not hit:
                 k += 1
@@ -680,6 +682,8 @@ class Interp(Expander, Builtins):
         assigns, words, redirs = node[1], node[2], node[3]
         if inp is None and st.ifds.get(0):
             return self.run_ins(st, [Inp(t) for t in st.ifds[0]], lambda i: self.n_s(node, st, i))
+        if st.traps:
+            self.fire_trap(st, "DEBUG", node[4])
         if not words:
             return self.with_redirs(redirs, st, inp, lambda i: self.assign_only(assigns, st), None) if redirs else self.assign_only(assigns, st)
         if redirs and len(words) == 1 and len(words[0]) == 1 and words[0][0][0] == "t" and words[0][0][1] == "exec":
@@ -696,6 +700,10 @@ class Interp(Expander, Builtins):
 
     def do_assigns(self, assigns, st):
         for name, sub, plus, parts in assigns:
+            if name in st.ro:
+                if not (parts and parts[0][0] == "arr"):
+                    self.word_str(parts, st)
+                continue
             if parts and parts[0][0] == "arr":
                 a = st.arr.setdefault(name, {})
                 if not plus:
@@ -797,6 +805,8 @@ class Interp(Expander, Builtins):
         if head in ("declare", "typeset", "local", "export", "readonly") and any(p[0] == "arr" for w in words for p in w):
             self.decl_arrays(words[1:], st)
             words = [[p for p in w if p[0] != "arr"] if any(p[0] == "arr" for p in w) else w for w in words]
+        if head in ("declare", "typeset", "local", "export", "readonly"):
+            words = [words[0]] + [decl_tilde(w) for w in words[1:]]
         penv = None
         if assigns:
             penv = {}
@@ -815,10 +825,12 @@ class Interp(Expander, Builtins):
         if not argv:
             if assigns:
                 self.do_assigns(assigns, st)
+            st.v["_"] = ("",) + tuple(x for x in st.v.get("_", ()) if x)
             st.status = True
             return [""]
         self.tick()
         st.status = None
+        st.v["_"] = (argv[-1],)
         return self.exec_cmd(argv, evs, penv, st, inp, 0, assigns)
 
     def exec_cmd(self, argv, evs, penv, st, inp, depth, assigns=None, skip=0):
@@ -837,11 +849,24 @@ class Interp(Expander, Builtins):
                     used.append(words[0])
                     text += st.aliases[words.pop(0)]
                 script = text + " " + " ".join(shquote(a) for a in words)
-                saved = {u: st.aliases.pop(u) for u in used}
-                try:
-                    return self.run_script(script, st, inp)
-                finally:
-                    st.aliases.update(saved)
+
+                def aliased(f):
+                    saved = {u: f.aliases.pop(u) for u in used}
+                    try:
+                        return self.run_script(script, f, inp)
+                    finally:
+                        f.aliases.update(saved)
+
+                if name not in st.funcs and name not in BUILTINS and name not in WRAPPERS and name not in SHELLS and name not in STUBS:
+                    return aliased(st)
+                start = inp.pos if inp is not None else 0
+
+                def plain(f):
+                    if inp is not None:
+                        inp.pos = start
+                    return self.exec_cmd(argv, evs, penv, f, inp, depth, assigns, 1)
+
+                return self.alts_run(st, [aliased, plain])
         if skip < 2 and name in st.funcs:
             return self.call_func(name, rest, st, inp, penv)
         if "/" in name:
@@ -855,6 +880,9 @@ class Interp(Expander, Builtins):
         w = WRAPPERS.get(name)
         if w is not None:
             return getattr(self, w)(rest, revs, penv, st, inp, depth)
+        target = st.hashed.get(name)
+        if target is not None and target != name:
+            return self.exec_cmd([target] + list(rest), [target] + list(revs), penv, st, inp, depth + 1, assigns, 2)
         if name in SHELLS:
             return self.shell_cmd(name, rest, penv, st, inp, depth)
         if name in STUBS:
@@ -924,7 +952,10 @@ class Interp(Expander, Builtins):
                     parts.append(x)
                     todo.append(x)
                 elif isinstance(x, (tuple, list)):
-                    stack.extend(x[1:] if isinstance(x, tuple) else x)
+                    if isinstance(x, tuple):
+                        stack.extend(x[1:4] if x and x[0] == "s" else x[1:])
+                    else:
+                        stack.extend(x)
                 elif isinstance(x, dict):
                     stack.extend(x.values())
         skip = {"HOME", "PWD", "OLDPWD"}
@@ -952,6 +983,8 @@ class Interp(Expander, Builtins):
             return [OPAQUE]
         saved_pos = st.pos
         st.pos = list(args)
+        st.fstack.append(name)
+        st.arr["FUNCNAME"] = {str(i): n for i, n in enumerate(st.fstack[::-1] + ["main"])}
         st.frames.append({})
         saved = {}
         if penv:
@@ -964,6 +997,11 @@ class Interp(Expander, Builtins):
         except ReturnFn as e:
             return getattr(e, "out", [""])
         finally:
+            st.fstack.pop()
+            if st.fstack:
+                st.arr["FUNCNAME"] = {str(i): n for i, n in enumerate(st.fstack[::-1] + ["main"])}
+            else:
+                st.arr.pop("FUNCNAME", None)
             frame = st.frames.pop()
             for k, v in frame.items():
                 if v is None:

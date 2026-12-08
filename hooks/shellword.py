@@ -34,6 +34,30 @@ def dedupe(items):
     return out
 
 
+LITERAL_TOKENS = frozenset(("main", "master", "head", "origin", "usr", "etc", "var", "bin", "sbin", "lib", "library", "users",
+                            "home", "opt", "applications", "system", "root", "boot", "srv", "mnt", "tmp", "private",
+                            "volumes", "dev", "proc", "sys"))
+ALNUM_RUN = lazyre.compile(r"[A-Za-z0-9_]+")
+
+
+def reduce_values(vals):
+    import shellwatch
+    seen, out = set(), []
+    for v in vals:
+        toks = ALNUM_RUN.findall(v)
+        if len(toks) == 1 and toks[0] == v:
+            out.append(v)
+            continue
+        if shellwatch.scan(v) or any(t.lower() in LITERAL_TOKENS for t in toks):
+            out.append(v)
+            continue
+        k = ALNUM_RUN.sub("a", v)
+        if k not in seen:
+            seen.add(k)
+            out.append(v)
+    return out
+
+
 def product(a, b):
     if len(a) * len(b) <= CAP:
         return [x + y for x in a for y in b]
@@ -272,12 +296,13 @@ class Expander:
         else:
             rx = re.compile("[" + re.escape(ws) + "]+")
         pieces = rx.split(text)
-        lead = bool(text) and rx.match(text) is not None and rx.match(text).end() > 0
+        head = rx.match(text) if text else None
+        lead = head is not None and head.end() > 0
         trail = False
         if pieces and pieces[-1] == "":
             pieces.pop()
             trail = True
-        if lead and pieces and pieces[0] == "":
+        if lead and pieces and pieces[0] == "" and not any(c in nw for c in head.group(0)):
             pieces.pop(0)
         return pieces, lead, trail
 
@@ -315,6 +340,8 @@ class Expander:
                 pieces, lead, trail = self.ifs_split(text, ifs)
                 if lead and state["ex"]:
                     flush()
+                    if pieces and pieces[0] == "":
+                        pieces = pieces[1:]
                 if not pieces:
                     if state["ex"]:
                         flush()
@@ -360,7 +387,7 @@ class Expander:
                 bases = nxt
                 continue
             try:
-                rx = glob_to_re(comp)
+                rx = glob_to_re(comp, nocase="shopt:nocaseglob" in st.opts)
             except Exception:
                 return []
             for b in bases:
@@ -443,6 +470,8 @@ class Expander:
     def scalar_vals(self, name, st):
         if name == "0":
             return (st.arg0,)
+        if name == "BASH_COMMAND" and name in st.v:
+            return st.v[name]
         if name in CONSTS:
             return (CONSTS[name],)
         if name == "#":

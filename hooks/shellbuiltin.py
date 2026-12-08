@@ -9,7 +9,7 @@ from shellexpand import OPAQUE, ExitShell, Inp, LoopCtl, ReturnFn
 
 BUILTINS = {
     ":": "b_true", "true": "b_true", "false": "b_false", "cd": "b_cd", "export": "b_export", "local": "b_declare",
-    "declare": "b_declare", "typeset": "b_declare", "readonly": "b_declare", "unset": "b_unset", "set": "b_set",
+    "declare": "b_declare", "typeset": "b_declare", "readonly": "b_readonly", "hash": "b_hash", "type": "b_type", "which": "b_which", "unset": "b_unset", "set": "b_set",
     "shift": "b_shift", "read": "b_read", "eval": "b_eval", "source": "b_source", ".": "b_source", "exec": "b_exec",
     "command": "b_command", "builtin": "b_builtin", "alias": "b_alias", "unalias": "b_unalias", "trap": "b_trap",
     "return": "b_return", "exit": "b_exit", "break": "b_break", "continue": "b_continue", "test": "b_test", "[": "b_test",
@@ -109,6 +109,9 @@ class Builtins:
         return [""]
 
     def b_return(self, rest, revs, penv, st, inp, depth):
+        if not st.frames and not st.retok:
+            st.status = False
+            return [""]
         raise ReturnFn()
 
     def b_exit(self, rest, revs, penv, st, inp, depth):
@@ -175,7 +178,6 @@ class Builtins:
             name, eq, val = a.partition("=")
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?", name):
                 continue
-            val = self.tilde_val(val, st)
             plus = name.endswith("+")
             name = name.rstrip("+")
             if eq:
@@ -210,7 +212,6 @@ class Builtins:
             name = name.rstrip("+")
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
                 continue
-            val = self.tilde_val(val, st)
             if local and name not in st.frames[-1]:
                 st.frames[-1][name] = st.v.get(name)
             if "A" in flags:
@@ -225,8 +226,13 @@ class Builtins:
                 st.v[name] = ("",)
             if "x" in flags:
                 st.exp.add(name)
+            if "r" in flags:
+                st.ro.add(name)
         st.status = True
         return [""]
+
+    def b_readonly(self, rest, revs, penv, st, inp, depth):
+        return self.b_declare(["-r"] + [a for a in rest if a != "-r"], revs, penv, st, inp, depth)
 
     def b_unset(self, rest, revs, penv, st, inp, depth):
         funcs = "-f" in rest
@@ -235,6 +241,8 @@ class Builtins:
                 continue
             if funcs:
                 st.funcs.pop(a, None)
+                continue
+            if a in st.ro:
                 continue
             m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\[([^\]]*)\]", a)
             if m:
@@ -347,13 +355,13 @@ class Builtins:
         st.status = True
         if not raw:
             line = re.sub(r"\\(.)", r"\1", line)
+        ifs = penv["IFS"] if penv and "IFS" in penv else self.ifs(st)
         if arr is not None:
-            st.arr[arr] = {str(k): v for k, v in enumerate(line.split())}
+            st.arr[arr] = {str(k): v for k, v in enumerate(self.ifs_split(line, ifs)[0])}
             return [""]
         if names == ["REPLY"]:
             st.setv("REPLY", (line,))
             return [""]
-        ifs = penv["IFS"] if penv and "IFS" in penv else self.ifs(st)
         if ifs == " \t\n":
             pieces = line.strip(" \t\n").split(None, len(names) - 1) if len(names) > 1 else [line.strip(" \t\n")]
         elif not ifs:
@@ -424,6 +432,15 @@ class Builtins:
         return self.run_script(text, st, inp)
 
     def b_source(self, rest, revs, penv, st, inp, depth):
+        st.retok += 1
+        try:
+            return self.source_file(rest, revs, penv, st, inp, depth)
+        except ReturnFn as e:
+            return getattr(e, "out", [""])
+        finally:
+            st.retok -= 1
+
+    def source_file(self, rest, revs, penv, st, inp, depth):
         if not rest:
             st.status = False
             return [""]
@@ -434,6 +451,8 @@ class Builtins:
         if OPAQUE in path:
             return self.run_script(OPAQUE, st, inp, args)
         alts = self.files.get(self.norm(path, st))
+        if alts is None and "/" not in path:
+            alts = self.path_sources(path, penv, st)
         if alts is None and FD_PATH.match(self.norm(path, st)):
             alts = self.read_alts(path, st)
         if alts is None:
@@ -442,6 +461,19 @@ class Builtins:
         if len(alts) == 1:
             return self.run_script(alts[0], st, inp, args)
         return self.alts_run(st, [(lambda f, t=t: self.run_script(t, f, inp, args)) for t in alts])
+
+    def path_sources(self, name, penv, st):
+        if penv and "PATH" in penv:
+            paths = [penv["PATH"]]
+        else:
+            paths = list(st.get("PATH") or ("",))
+        found = []
+        for pv in paths:
+            for d in (pv or ".").split(":"):
+                for t in self.files.get(self.norm((d or ".") + "/" + name, st)) or ():
+                    if t not in found:
+                        found.append(t)
+        return found or None
 
     def b_exec(self, rest, revs, penv, st, inp, depth):
         if not rest:
@@ -489,6 +521,24 @@ class Builtins:
             return [""]
         return getattr(self, b)(rest[1:], revs[1:], penv, st, inp, depth)
 
+    def b_hash(self, rest, revs, penv, st, inp, depth):
+        if rest[:1] == ["-r"]:
+            st.hashed.clear()
+        elif rest[:1] == ["-p"] and len(rest) >= 3:
+            st.hashed[rest[2]] = rest[1]
+        st.status = True
+        return [""]
+
+    def b_type(self, rest, revs, penv, st, inp, depth):
+        st.status = None
+        if any(a in ("-P", "-p") for a in rest):
+            return self.b_which([a for a in rest if not a.startswith("-")], revs, penv, st, inp, depth)
+        return [OPAQUE]
+
+    def b_which(self, rest, revs, penv, st, inp, depth):
+        st.status = None
+        return ["".join("/usr/bin/%s\n" % n for n in rest if not n.startswith("-"))]
+
     def b_alias(self, rest, revs, penv, st, inp, depth):
         for a in rest:
             name, eq, val = a.partition("=")
@@ -517,10 +567,12 @@ class Builtins:
         st.status = True
         return [""]
 
-    def fire_trap(self, st, sig):
+    def fire_trap(self, st, sig, cmd=None):
         text = st.traps.get(sig)
         if not text or sig in self.firing:
             return
+        if cmd is not None:
+            st.v["BASH_COMMAND"] = (cmd,)
         saved = st.status
         self.firing.add(sig)
         try:
@@ -767,6 +819,7 @@ class Builtins:
         st.status = None
         if not text.strip(" \t\n\0") and OPAQUE not in text:
             return [""]
+        groups = None
         if OPAQUE in text:
             items = [OPAQUE]
         elif nul:
@@ -774,8 +827,13 @@ class Builtins:
         elif delim is not None:
             d = delim.encode().decode("unicode_escape") if delim.startswith("\\") else delim
             items = [x for x in text.split(d) if x != ""]
-        elif repl is not None or lines_mode is not None:
-            items = [x.strip() for x in text.split("\n") if x.strip()]
+        elif repl is not None:
+            items = [" ".join(self.xargs_words(x)) for x in text.split("\n") if x.strip()]
+        elif lines_mode is not None:
+            rows = [self.xargs_words(x) for x in text.split("\n") if x.strip()]
+            step = lines_mode or 1
+            groups = [[w for r in rows[k:k + step] for w in r] for k in range(0, len(rows), step)]
+            items = [w for g in groups for w in g]
         else:
             try:
                 items = shlex.split(text)
@@ -786,12 +844,10 @@ class Builtins:
             for it in items:
                 batches.append([c.replace(repl, it) for c in cmd])
         else:
-            size = per or lines_mode or 0
-            if repl is None and lines_mode and not per:
-                items = [[x] for x in items]
-                items = [" ".join(items[k:k + lines_mode]) for k in range(0, len(items), lines_mode)]
-                items = [y for x in items for y in shlex.split(x)] if False else items
-            if size and len(items) > size:
+            size = per or 0
+            if groups is not None:
+                chunks = groups
+            elif size and len(items) > size:
                 chunks = [items[k:k + size] for k in range(0, len(items), size)]
             else:
                 chunks = [items]
@@ -801,6 +857,13 @@ class Builtins:
         for b in batches[:16]:
             outs = cat(outs, self.exec_cmd(b, [False] * len(b), penv, st, None, depth + 1, None, 2))
         return outs
+
+    @staticmethod
+    def xargs_words(line):
+        try:
+            return shlex.split(line)
+        except ValueError:
+            return line.split()
 
     @staticmethod
     def to_n(v):
