@@ -2369,12 +2369,24 @@ def for_antigravity(r):
     return {"decision": out["permissionDecision"], "reason": reason}
 
 
+def fail_closed(raw, tool):
+    try:
+        import shellwatch
+        if tool and tool not in ("Bash", "bash"):
+            return None
+        return shellwatch.scan_decision(sys.modules[__name__], raw, "the hook hit an internal error")
+    except Exception:
+        return None
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     copilot = argv[:2] == ["--format", "copilot"] or argv[:1] == ["--format=copilot"]
     antigravity = argv[:2] == ["--format", "antigravity"] or argv[:1] == ["--format=antigravity"]
+    raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+    tool, where = "", "."
     try:
-        p = json.load(sys.stdin)
+        p = json.loads(raw)
         if copilot:
             p = copilot_payload(p)
         elif antigravity:
@@ -2385,7 +2397,8 @@ def main(argv=None):
             ti = dict(ti, **{dst: ti[src] for src, dst in COPILOT_FIELDS if src in ti and dst not in ti})
         where = p.get("cwd") or os.getcwd()
         if tool == "Bash":
-            r = check_bash(ti.get("command", ""), where)
+            import shellwatch
+            r = shellwatch.run(sys.modules[__name__], ti.get("command", ""), where)
             if not r:
                 r = check_subagent_wait(p, copilot) or check_fresh_session(p) or (None if copilot else check_offload(p))
         elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
@@ -2420,9 +2433,11 @@ def main(argv=None):
         else:
             r = None
     except Exception:
-        if antigravity:
-            print(json.dumps({"decision": "allow"}))
-        return 0
+        r = fail_closed(raw, tool)
+        if not r:
+            if antigravity:
+                print(json.dumps({"decision": "allow"}))
+            return 0
     if r:
         agent = "copilot" if copilot else ("antigravity" if antigravity else "claude")
         log_decision(r, tool, where, agent)

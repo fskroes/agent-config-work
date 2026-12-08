@@ -1,0 +1,1206 @@
+import itertools
+import os
+import posixpath
+import re
+import time
+
+from shellbuiltin import Builtins, BUILTINS, WRAPPERS, SHELLS
+from shellcall import Call, MAX_ALTS, MAX_OUT, cat, union
+from shellexpand import (OPAQUE, MAXALT, Abort, Budget, ExitShell, Inp, LoopCtl, ReturnFn, St, glob_match, has_glob,
+                         norm_path)
+from shellparse import Deadline, ParseError, parse
+from shellrules import Rules, resolve_git
+from shellutils import INERT_OUT, util
+from shellword import Expander, dedupe, shquote
+
+STUBS = frozenset(("git", "gh", "rm", "rsync", "cp", "mv", "ssh", "scp", "kubectl", "security", "wrangler", "sudo", "fly",
+                   "flyctl", "vercel", "docker", "systemctl", "launchctl", "pm2", "swift", "xcodebuild", "make", "mini",
+                   "npx", "pnpx", "bunx", "doas"))
+CANDIDATES = ("git", "gh", "rm", "kubectl", "wrangler", "fly", "vercel", "security", "ssh")
+PASSTHRU = frozenset(("echo", "printf", "cat", "basename", "dirname", "head", "tail", "pwd", "tee"))
+
+
+class CtxProxy:
+    def __init__(self, ctx, ip):
+        self.__dict__["ctx"] = ctx
+        self.__dict__["ip"] = ip
+
+    def __getattr__(self, name):
+        return getattr(self.__dict__["ctx"], name)
+
+    def read(self, path, cwd):
+        return self.__dict__["ip"].ctx_read(path, cwd)
+
+    def pr_create(self, args, cwd, stdin):
+        ctx = self.__dict__["ctx"]
+        ctx.virtual = self.__dict__["ip"].ctx_file
+        try:
+            return ctx.pr_create(args, cwd, stdin)
+        finally:
+            ctx.virtual = None
+
+
+class Result:
+    def __init__(self):
+        self.hits = []
+        self.incomplete = False
+        self.tails = []
+        self.error = None
+
+
+def first_status(forks):
+    s = {f.status for f in forks}
+    return s.pop() if len(s) == 1 else None
+
+
+def has_sub(parts):
+    for p in parts:
+        k = p[0]
+        if k in ("c", "p", "a"):
+            return True
+        if k == "v" and p[3] is not None and (has_sub(p[3][1] or []) or has_sub(p[3][2] or [])):
+            return True
+        if k == "seq" and has_sub(p[1]):
+            return True
+    return False
+
+
+class Interp(Expander, Builtins):
+    def __init__(self, ctx, home, cwd, deadline, env=None, budget=8000):
+        self.ctx = ctx
+        self.home = home
+        self.deadline = deadline
+        self.budget = budget
+        self.steps = 0
+        self.depth = 0
+        self.fan = 0
+        self.fresh = set()
+        self.rules = Rules(CtxProxy(ctx, self), home)
+        self.files = {}
+        self.dirs = set()
+        self.sinks = {}
+        self.tails = []
+        self.incomplete = False
+        self.firing = set()
+        self.err = []
+        self.fd = 60
+        self.tmp = 0
+        self.parsed = {}
+        self.base_env = dict(os.environ) if env is None else dict(env)
+        self.base_env.setdefault("HOME", home)
+        self.init_exp()
+        self.cwd0 = cwd
+
+    def new_state(self, cwd=None):
+        st = St(self.home, cwd or self.cwd0)
+        for k, v in self.base_env.items():
+            if k.startswith("BASH_FUNC") or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                continue
+            st.v[k] = (v,)
+            st.exp.add(k)
+        st.v["PWD"] = (st.cwd,)
+        return st
+
+    def tick(self, n=1):
+        self.steps += n
+        if self.steps > self.budget:
+            raise Budget()
+        if time.monotonic() > self.deadline:
+            raise Deadline()
+
+    def make_env(self, st, penv):
+        if penv and None in penv:
+            env = {}
+        else:
+            env = {k: st.v[k][0] for k in st.exp if k in st.v}
+        if penv:
+            for k, v in penv.items():
+                if k is None:
+                    continue
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
+        return env
+
+    def child_state(self, st, penv):
+        env = self.make_env(st, penv)
+        n = St(self.home, st.cwd)
+        n.v = {k: (v,) for k, v in env.items()}
+        n.v.setdefault("HOME", (self.home,))
+        n.v["PWD"] = (st.cwd,)
+        n.exp = set(n.v)
+        n.funcs = dict(st.funcs)
+        n.opts = {o for o in st.opts if o.startswith("shopt:")}
+        return n
+
+    def norm(self, path, st):
+        return norm_path(st.cwd, path)
+
+    def exists(self, path):
+        return path in self.files or path in self.dirs or os.path.exists(path)
+
+    def listdir(self, d):
+        names = set()
+        pre = d.rstrip("/") + "/"
+        for p in list(self.files) + list(self.dirs):
+            if p.startswith(pre):
+                names.add(p[len(pre):].split("/")[0])
+        try:
+            names.update(os.listdir(d)[:2000])
+        except OSError:
+            pass
+        return sorted(names)
+
+    def read_alts(self, path, st):
+        p = self.norm(path, st)
+        if p in self.files:
+            return list(self.files[p])
+        if p in self.sinks or p in self.dirs:
+            return None
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) <= MAX_OUT:
+                with open(p, "r", encoding="utf-8", errors="surrogateescape") as fh:
+                    return [fh.read()]
+        except OSError:
+            pass
+        return None
+
+    def read_file(self, path, st):
+        alts = self.read_alts(path, st)
+        if alts is None:
+            return None
+        return alts[0] if len(alts) == 1 else OPAQUE
+
+    def ctx_file(self, path, cwd):
+        alts = self.read_alts(path, St(self.home, cwd))
+        if alts is None:
+            return None
+        return "".join(alts)
+
+    def ctx_read(self, path, cwd):
+        alts = self.read_alts(path, St(self.home, cwd))
+        return "".join(alts) if alts else ""
+
+    def write_file(self, path, text, append, st):
+        p = self.norm(path, st)
+        if p in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"):
+            return
+        self.tick()
+        sink = self.sinks.get(p)
+        if sink is not None:
+            f = sink[1].fork()
+            try:
+                self.run_nodes(sink[0], f, Inp(text))
+            except (ExitShell, ReturnFn, LoopCtl):
+                pass
+            return
+        old = self.read_alts(p, st) if append else None
+        if old is None:
+            old = [""]
+        new = [(o + text) if append else text for o in old] if append else [text]
+        fresh = p in self.fresh
+        self.fresh.discard(p)
+        if self.fan and p in self.files and not fresh:
+            new = union(self.files[p], new) if len(self.files[p]) < 6 else [OPAQUE]
+        self.files[p] = [x if len(x) <= MAX_OUT else OPAQUE for x in new]
+        parent = posixpath.dirname(p)
+        while parent not in ("", "/"):
+            self.dirs.add(parent)
+            parent = posixpath.dirname(parent)
+        self.rules.note_write(p, "".join(self.files[p]))
+
+    def listing(self, args, st):
+        targets = [a for a in args if not a.startswith("-")] or ["."]
+        show_all = any(a.startswith("-") and not a.startswith("--") and ("a" in a or "A" in a) for a in args)
+        out = []
+        for t in targets:
+            d = self.norm(t, st)
+            if d in self.files and d not in self.dirs and not os.path.isdir(d):
+                out.append(t)
+                continue
+            names = self.listdir(d)
+            if len(targets) > 1:
+                out.append(t + ":")
+            out.extend(n for n in names if show_all or not n.startswith("."))
+        return "".join(x + "\n" for x in out)
+
+    def mktemp(self, args):
+        self.tmp += 1
+        d = "-d" in args
+        base = "/tmp/tmp.%06d" % self.tmp
+        for a in args:
+            if not a.startswith("-") and "X" in a:
+                base = re.sub(r"X+$", "%06d" % self.tmp, a)
+                if not base.startswith("/"):
+                    base = "/tmp/" + base
+        if d:
+            self.dirs.add(base)
+        else:
+            self.files[base] = [""]
+        return base + "\n"
+
+    def procsub(self, p, st):
+        self.fd += 1
+        path = "/dev/fd/%d" % self.fd
+        if p[2] == "<":
+            self.files[path] = self.run_capture(p[1], st)
+        else:
+            self.sinks[path] = (p[1], st.fork())
+        return path
+
+    def run_capture(self, nodes, st):
+        f = st.fork()
+        self.depth += 1
+        try:
+            if self.depth > 40:
+                self.incomplete = True
+                return [OPAQUE]
+            f.traps = {}
+            try:
+                outs = self.run_nodes(nodes, f, None)
+            except (ExitShell, ReturnFn, LoopCtl) as e:
+                outs = getattr(e, "out", [""])
+            self.sub_exit(f)
+        finally:
+            self.depth -= 1
+        return dedupe(outs) or [""]
+
+    def parse_cached(self, text):
+        r = self.parsed.get(text)
+        if r is None:
+            r = parse(text, self.deadline)
+            if len(self.parsed) < 256:
+                self.parsed[text] = r
+        return r
+
+    def run_script(self, text, st, inp, args=None):
+        if not text.replace(OPAQUE, "").strip():
+            return [""]
+        self.tick()
+        nodes, tail = self.parse_cached(text)
+        if tail is not None:
+            self.tails.append(text[tail[1]:])
+        if args is not None:
+            saved = st.pos
+            st.pos = list(args)
+        try:
+            return self.run_nodes(nodes, st, inp)
+        finally:
+            if args is not None:
+                st.pos = saved
+
+    def run_nodes(self, nodes, st, inp):
+        outs = [""]
+        for n in nodes:
+            if st.traps:
+                self.fire_trap(st, "DEBUG")
+            try:
+                o = self.run_node(n, st, inp)
+            except (ExitShell, ReturnFn, LoopCtl) as e:
+                e.out = cat(outs, getattr(e, "out", [""]))
+                raise
+            tgt = st.fds.get(1) if st.fds else None
+            if tgt is not None and tgt != "stdout":
+                self.emit_file(tgt, o, st)
+                o = [""]
+            outs = cat(outs, o)
+            if st.traps and st.status is not True:
+                self.fire_trap(st, "ERR")
+        return outs
+
+    def emit_file(self, tgt, outs, st):
+        if len(outs) == 1:
+            self.write_file(tgt[0], outs[0], tgt[1], st)
+            return
+        self.fan += 1
+        try:
+            for o in outs:
+                self.write_file(tgt[0], o, True, st)
+        finally:
+            self.fan -= 1
+
+    def exec_redirs(self, redirs, st):
+        for r in redirs:
+            fd, op, tparts = r[1], r[2], r[3]
+            ts = self.word_str(tparts, st) if tparts else []
+            t = ts[0] if ts else ""
+            if op in (">", ">>", ">|", "&>", "&>>") and OPAQUE not in t:
+                p = self.norm(t, st)
+                if p in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+                    continue
+                if op in (">", ">|", "&>"):
+                    self.write_file(p, "", False, st)
+                st.fds[1 if fd is None or op.startswith("&") else fd] = (p, True)
+            elif op == ">&" and t.isdigit():
+                src = 1 if fd is None else fd
+                cur = st.fds.get(int(t), "stdout")
+                if cur == "stdout":
+                    st.fds.pop(src, None) if src == 1 else st.fds.__setitem__(src, "stdout")
+                else:
+                    st.fds[src] = cur
+            elif op == ">&" and t == "-":
+                st.fds.pop(1 if fd is None else fd, None)
+        st.status = True
+        return [""]
+
+    def run_node(self, node, st, inp):
+        self.tick()
+        return getattr(self, "n_" + node[0])(node, st, inp)
+
+    def alts_run(self, st, fns):
+        forks, outs, errs = [], [], []
+        self.fan += 1
+        try:
+            for fn in fns:
+                f = st.fork()
+                try:
+                    o = fn(f)
+                    outs.extend(o)
+                    forks.append(f)
+                except ExitShell as e:
+                    outs.extend(getattr(e, "out", [""]))
+                    errs.append(e)
+                except (ReturnFn, LoopCtl) as e:
+                    outs.extend(getattr(e, "out", [""]))
+                    forks.append(f)
+                    errs.append(e)
+        finally:
+            self.fan -= 1
+        if len(errs) == len(fns):
+            err = errs[0]
+            err.out = dedupe(outs) or [""]
+            raise err
+        st.__dict__.update(forks[0].__dict__)
+        if len(forks) > 1:
+            st.merge(forks[1:])
+        return union([], outs) if len(outs) > 1 else (outs or [""])
+
+    def noop(self, f):
+        return [""]
+
+    def n_and(self, node, st, inp):
+        return self.run_chain(node, st, inp)
+
+    def n_or(self, node, st, inp):
+        return self.run_chain(node, st, inp)
+
+    def run_chain(self, node, st, inp):
+        items, ops = [], []
+        while node[0] in ("and", "or"):
+            items.append(node[2])
+            ops.append(node[0])
+            node = node[1]
+        items.append(node)
+        items.reverse()
+        ops.reverse()
+        first = self.run_node(items[0], st, inp)
+        return cat(first, self.chain_rest(ops, items, 0, st, inp))
+
+    def chain_rest(self, ops, items, i, st, inp):
+        outs = [""]
+        while i < len(ops):
+            run_when = ops[i] == "and"
+            s = st.status
+            if s is None:
+                def go_run(f, i=i):
+                    return cat(self.run_node(items[i + 1], f, inp), self.chain_rest(ops, items, i + 1, f, inp))
+
+                def go_skip(f, i=i):
+                    f.status = not run_when
+                    return self.chain_rest(ops, items, i + 1, f, inp)
+                return cat(outs, self.alts_run(st, [go_run, go_skip]))
+            if s is run_when:
+                outs = cat(outs, self.run_node(items[i + 1], st, inp))
+            i += 1
+        return outs
+
+    def n_pipe(self, node, st, inp):
+        items, neg = node[1], node[2]
+        ins = [inp]
+        outs = [""]
+        forks = []
+        for item in items:
+            stage, forks = [], []
+            for i in ins:
+                f = st.fork()
+                f.traps = {}
+                try:
+                    stage.extend(self.run_node(item, f, i))
+                except (ExitShell, ReturnFn, LoopCtl) as e:
+                    stage.extend(getattr(e, "out", [""]))
+                self.sub_exit(f)
+                forks.append(f)
+            outs = dedupe(stage) or [""]
+            if len(outs) > MAX_ALTS:
+                outs = [OPAQUE]
+            ins = [Inp(o) for o in outs]
+        s = first_status(forks)
+        st.status = (not s) if (neg and s is not None) else (None if neg else s)
+        return outs
+
+    def sub_exit(self, f):
+        try:
+            self.run_traps(f)
+        except (ExitShell, ReturnFn, LoopCtl):
+            pass
+
+    def n_subshell(self, node, st, inp):
+        f = st.fork()
+        f.traps = {}
+        try:
+            outs = self.run_nodes(node[1], f, inp)
+        except (ExitShell, ReturnFn, LoopCtl) as e:
+            outs = getattr(e, "out", [""])
+        self.sub_exit(f)
+        st.status = f.status
+        return outs
+
+    def n_group(self, node, st, inp):
+        return self.run_nodes(node[1], st, inp)
+
+    def n_func(self, node, st, inp):
+        st.funcs[node[1]] = node[2]
+        st.status = True
+        return [""]
+
+    def n_arith(self, node, st, inp):
+        texts = self.word_str(node[1], st)
+        vals = []
+        for t in texts:
+            if OPAQUE in t:
+                vals.append(None)
+                continue
+            try:
+                vals.append(self.arith_int(t, st))
+            except (ValueError, RecursionError, OverflowError, ZeroDivisionError):
+                vals.append(None)
+        st.status = None if None in vals or len(set(vals)) > 1 else (vals[0] != 0)
+        return [""]
+
+    def n_dbr(self, node, st, inp):
+        st.status = self.test_words(node[1], st, True)
+        return [""]
+
+    def n_if(self, node, st, inp):
+        arms, els = node[1], node[2]
+        return self.if_chain(arms, 0, els, st, inp)
+
+    def if_chain(self, arms, i, els, st, inp):
+        if i >= len(arms):
+            st.status = True
+            return self.run_nodes(els, st, inp) if els else [""]
+        cond, body = arms[i]
+        co = self.run_nodes(cond, st, inp)
+        s = st.status
+        if s is True:
+            return cat(co, self.run_nodes(body, st, inp))
+        if s is False:
+            return cat(co, self.if_chain(arms, i + 1, els, st, inp))
+        return cat(co, self.alts_run(st, [lambda f: self.run_nodes(body, f, inp),
+                                          lambda f: self.if_chain(arms, i + 1, els, f, inp)]))
+
+    def n_while(self, node, st, inp):
+        cond, body, until = node[1], node[2], node[3]
+        outs = [""]
+        try:
+            for _ in range(200):
+                co = self.run_nodes(cond, st, inp)
+                outs = cat(outs, co)
+                s = st.status
+                if s is not None and until:
+                    s = not s
+                if s is False:
+                    st.status = True
+                    return outs
+                if s is None:
+                    outs = cat(outs, self.alts_run(st, [lambda f: self.loop_passes(cond, body, f, inp), self.noop]))
+                    return outs
+                try:
+                    outs = cat(outs, self.run_nodes(body, st, inp))
+                except LoopCtl as e:
+                    outs = cat(outs, getattr(e, "out", [""]))
+                    if e.n > 1:
+                        e.n -= 1
+                        e.out = outs
+                        raise
+                    if e.kind == "break":
+                        return outs
+            self.incomplete = True
+        finally:
+            pass
+        return outs
+
+    def loop_passes(self, cond, body, st, inp):
+        outs = [""]
+        for _ in range(3):
+            try:
+                outs = cat(outs, self.run_nodes(cond, st, inp))
+                outs = cat(outs, self.run_nodes(body, st, inp))
+            except LoopCtl as e:
+                outs = cat(outs, getattr(e, "out", [""]))
+                if e.n > 1:
+                    e.n -= 1
+                    e.out = outs
+                    raise
+                if e.kind == "break":
+                    break
+        return outs
+
+    def n_for(self, node, st, inp):
+        name, words, body = node[1], node[2], node[3]
+        if name is None:
+            st.status = True
+            return self.alts_run(st, [lambda f: self.loop_passes([], body, f, inp), self.noop])
+        if words is None:
+            alts = [[(a, False) for a in st.pos]]
+        else:
+            alts = self.argv_alts(words, st)
+            alts = [list(zip(a[0], a[1])) for a in alts]
+        if len(alts) == 1:
+            return self.for_items(name, alts[0], body, st, inp)
+        return self.alts_run(st, [(lambda f, a=a: self.for_items(name, a, body, f, inp)) for a in alts])
+
+    def for_items(self, name, items, body, st, inp):
+        outs = [""]
+        st.status = True
+        head, rest = items[:200], items[200:]
+        try:
+            for v, ev in head:
+                st.setv(name, (v,))
+                try:
+                    outs = cat(outs, self.run_nodes(body, st, inp))
+                except LoopCtl as e:
+                    outs = cat(outs, getattr(e, "out", [""]))
+                    if e.n > 1:
+                        e.n -= 1
+                        e.out = outs
+                        raise
+                    if e.kind == "break":
+                        return outs
+            if rest:
+                self.incomplete = True
+                st.setv(name, tuple(dedupe([v for v, ev in rest])[:MAXALT]))
+                outs = cat(outs, self.run_nodes(body, st, inp))
+        except LoopCtl as e:
+            outs = cat(outs, getattr(e, "out", [""]))
+            if e.n > 1:
+                e.n -= 1
+                e.out = outs
+                raise
+        return outs
+
+    def n_case(self, node, st, inp):
+        subjects = self.word_str(node[1], st)
+        arms = node[2]
+        det = len(subjects) == 1 and OPAQUE not in subjects[0]
+        if det:
+            return self.case_run(subjects[0], arms, st, inp)
+        fns = []
+        for k in range(len(arms)):
+            fns.append(lambda f, k=k: self.arm_chain(arms, k, f, inp))
+        fns.append(self.noop)
+        return self.alts_run(st, fns)
+
+    def arm_chain(self, arms, k, st, inp):
+        outs = [""]
+        while k < len(arms):
+            outs = cat(outs, self.run_nodes(arms[k][1], st, inp))
+            term = arms[k][2]
+            if term == ";&":
+                k += 1
+                continue
+            break
+        return outs
+
+    def case_run(self, subject, arms, st, inp):
+        outs = [""]
+        k = 0
+        matched = False
+        while k < len(arms):
+            pats, body, term = arms[k]
+            hit = matched
+            if not hit:
+                for p in pats:
+                    for ps in self.word_pat(p, st):
+                        if glob_match(ps, subject):
+                            hit = True
+            if not hit:
+                k += 1
+                continue
+            outs = cat(outs, self.run_nodes(body, st, inp))
+            if term == ";;":
+                break
+            if term == ";&":
+                matched = True
+            else:
+                matched = False
+            k += 1
+        st.status = True if st.status is None and not outs else st.status
+        return outs
+
+    def n_redir(self, node, st, inp):
+        return self.with_redirs(node[2], st, inp, lambda i: self.run_node(node[1], st, i), None)
+
+    def n_s(self, node, st, inp):
+        assigns, words, redirs = node[1], node[2], node[3]
+        if not words:
+            return self.with_redirs(redirs, st, inp, lambda i: self.assign_only(assigns, st), None) if redirs else self.assign_only(assigns, st)
+        if redirs and len(words) == 1 and len(words[0]) == 1 and words[0][0][0] == "t" and words[0][0][1] == "exec":
+            return self.exec_redirs(redirs, st)
+        return self.with_redirs(redirs, st, inp, lambda i: self.simple(assigns, words, st, i), None)
+
+    def assign_only(self, assigns, st):
+        sub = False
+        for a in assigns:
+            sub = sub or has_sub(a[3])
+        self.do_assigns(assigns, st)
+        st.status = None if sub else True
+        return [""]
+
+    def do_assigns(self, assigns, st):
+        for name, sub, plus, parts in assigns:
+            if parts and parts[0][0] == "arr":
+                items = []
+                for w in parts[0][1]:
+                    for alt in self.argv_alts([w], st)[:1]:
+                        items.extend(alt[0])
+                a = st.arr.setdefault(name, {})
+                if not plus:
+                    a.clear()
+                base = len(a)
+                for i, v in enumerate(items):
+                    a[str(base + i)] = v
+                if "0" in a:
+                    st.v.pop(name, None)
+                continue
+            vals = self.word_str(parts, st)
+            if sub is not None:
+                key = self.dq_text(sub, st) if name in st.assoc else self.safe_index(sub, st)
+                st.arr.setdefault(name, {})[key] = vals[0]
+                if name in st.v and "0" not in st.arr[name]:
+                    st.arr[name]["0"] = st.v[name][0]
+                continue
+            if plus:
+                old = st.get(name) or ("",)
+                vals = dedupe([o + v for o in old for v in vals])[:MAXALT]
+            st.setv(name, vals)
+
+    def safe_index(self, sub, st):
+        text = self.dq_text(sub, st) if ("$" in sub or "`" in sub) else sub
+        if OPAQUE in text:
+            return "0"
+        try:
+            return str(self.arith_int(text, st))
+        except (ValueError, RecursionError, ZeroDivisionError, OverflowError):
+            return "0"
+
+    def argv_alts(self, words, st):
+        per = [self.word_fields(w, st) for w in words]
+        total = 1
+        for p in per:
+            total *= len(p)
+            if total > 64:
+                break
+        if total <= 64:
+            combos = itertools.product(*per)
+        else:
+            base = [p[0] for p in per]
+            combos = [tuple(base)]
+            for i, p in enumerate(per):
+                for alt in p[1:]:
+                    c = list(base)
+                    c[i] = alt
+                    combos.append(tuple(c))
+        out = []
+        for combo in combos:
+            vals, evs = [], []
+            for fields in combo:
+                for v, ev in fields:
+                    vals.append(v)
+                    evs.append(ev)
+            out.append((vals, evs))
+        return out or [([], [])]
+
+    def decl_arrays(self, words, st):
+        for w in words:
+            arr = [p for p in w if p[0] == "arr"]
+            if not arr or len(w) < 2 or w[0][0] != "t" or not w[0][1].endswith("="):
+                continue
+            name = w[0][1][:-1]
+            plus = name.endswith("+")
+            name = name.rstrip("+")
+            self.do_assigns([(name, None, plus, [arr[0]])], st)
+
+    def simple(self, assigns, words, st, inp):
+        head = words[0][0][1] if len(words[0]) == 1 and words[0][0][0] == "t" else None
+        if head in ("declare", "typeset", "local", "export", "readonly") and any(p[0] == "arr" for w in words for p in w):
+            self.decl_arrays(words[1:], st)
+            words = [[p for p in w if p[0] != "arr"] if any(p[0] == "arr" for p in w) else w for w in words]
+        penv = None
+        if assigns:
+            penv = {}
+            tmp = st.fork()
+            self.do_assigns(assigns, tmp)
+            for a in assigns:
+                if a[1] is None and not (a[3] and a[3][0][0] == "arr"):
+                    v = tmp.get(a[0])
+                    penv[a[0]] = v[0] if v else ""
+        alts = self.argv_alts(words, st)
+        if len(alts) == 1:
+            return self.exec_argv(alts[0][0], alts[0][1], penv, st, inp, assigns)
+        return self.alts_run(st, [(lambda f, a=a: self.exec_argv(a[0], a[1], penv, f, inp, assigns)) for a in alts])
+
+    def exec_argv(self, argv, evs, penv, st, inp, assigns=None):
+        if not argv:
+            if assigns:
+                self.do_assigns(assigns, st)
+            st.status = True
+            return [""]
+        self.tick()
+        st.status = None
+        return self.exec_cmd(argv, evs, penv, st, inp, 0, assigns)
+
+    def exec_cmd(self, argv, evs, penv, st, inp, depth, assigns=None, skip=0):
+        name = argv[0]
+        rest, revs = argv[1:], evs[1:]
+        if OPAQUE in name:
+            return self.dynamic(argv, evs, penv, st, inp)
+        if depth > 6:
+            self.incomplete = True
+            return [OPAQUE]
+        if skip < 1 and name in st.aliases:
+            text = st.aliases[name]
+            if text.strip():
+                used, words = [name], list(rest)
+                while text[-1:] in (" ", "\t") and words and words[0] in st.aliases and words[0] not in used:
+                    used.append(words[0])
+                    text += st.aliases[words.pop(0)]
+                script = text + " " + " ".join(shquote(a) for a in words)
+                saved = {u: st.aliases.pop(u) for u in used}
+                try:
+                    return self.run_script(script, st, inp)
+                finally:
+                    st.aliases.update(saved)
+        if skip < 2 and name in st.funcs:
+            return self.call_func(name, rest, st, inp, penv)
+        if "/" in name:
+            return self.exec_path(name, rest, revs, penv, st, inp, depth, assigns)
+        return self.exec_named(name, rest, revs, penv, st, inp, depth, assigns, skip)
+
+    def exec_named(self, name, rest, revs, penv, st, inp, depth, assigns=None, skip=0):
+        b = BUILTINS.get(name)
+        if b is not None:
+            return getattr(self, b)(rest, revs, penv, st, inp, depth)
+        w = WRAPPERS.get(name)
+        if w is not None:
+            return getattr(self, w)(rest, revs, penv, st, inp, depth)
+        if name in SHELLS:
+            return self.shell_cmd(name, rest, penv, st, inp, depth)
+        if name in STUBS:
+            return self.emit(name, rest, revs, penv, st, inp)
+        text = inp.text[inp.pos:] if inp is not None else None
+        if name in INERT_OUT and name not in ("date", "mktemp", "which", "type", "whoami", "id", "hostname", "uname", "logname"):
+            self.inert(name, rest, st)
+            st.status = True if name in ("true", ":") else None
+            return [""]
+        res = self.emulate(name, rest, text, st)
+        if res is not None:
+            if inp is not None and name in ("cat", "tr", "cut", "head", "tail", "sort", "uniq", "grep", "sed", "awk", "rev", "wc"):
+                inp.pos = len(inp.text)
+            return [res]
+        return [OPAQUE]
+
+    def emulate(self, name, args, stdin, st):
+        joined = "".join(args)
+        if OPAQUE in joined or (stdin and OPAQUE in stdin):
+            if name not in PASSTHRU:
+                return OPAQUE
+        if name == "awk" or name in ("gawk", "mawk", "nawk"):
+            self.awk_exec(args, st, stdin)
+        try:
+            self.tick(2)
+            r = util(name, args, stdin, self, st)
+        except (ValueError, IndexError, KeyError, re.error, OverflowError, RecursionError, UnicodeError):
+            return OPAQUE
+        if r is None:
+            return None
+        return r if len(r) <= MAX_OUT else OPAQUE
+
+    def inert(self, name, args, st):
+        files = [a for a in args if not a.startswith("-")]
+        if name == "mkdir":
+            for f in files:
+                p = self.norm(f, st)
+                self.dirs.add(p)
+        elif name in ("touch", "install"):
+            for f in files:
+                p = self.norm(f, st)
+                if p not in self.files:
+                    self.files[p] = [""]
+        elif name == "ln" and len(files) >= 2:
+            src = self.read_alts(files[0], st)
+            if src is not None:
+                dest = self.norm(files[-1], st)
+                self.files[dest] = src
+                self.rules.note_write(dest, "".join(src))
+
+    def residual_text(self, name, st):
+        seen, parts, todo = set(), [], [name]
+        while todo:
+            n = todo.pop()
+            if n in seen or n not in st.funcs:
+                continue
+            seen.add(n)
+            stack = [st.funcs[n]]
+            while stack:
+                x = stack.pop()
+                if isinstance(x, str):
+                    parts.append(x)
+                    todo.append(x)
+                elif isinstance(x, (tuple, list)):
+                    stack.extend(x[1:] if isinstance(x, tuple) else x)
+                elif isinstance(x, dict):
+                    stack.extend(x.values())
+        skip = {"HOME", "PWD", "OLDPWD"}
+        values = []
+        for k, vals in st.v.items():
+            if k not in skip and self.base_env.get(k) != vals[0]:
+                values.extend(vals)
+        for a in st.arr.values():
+            values.extend(a.values())
+        values.extend(st.pos)
+        return "\n".join(parts), [v.split(None, 1)[0] for v in values if v.strip()]
+
+    def recursion_converged(self, name, st):
+        import shellwatch
+        code, values = self.residual_text(name, st)
+        if shellwatch.scan(code) is not None:
+            return False
+        return not any(shellwatch.SENSITIVE.search(v.lower()) for v in values)
+
+    def call_func(self, name, args, st, inp, penv=None):
+        if len(st.frames) > 8:
+            if not self.recursion_converged(name, st):
+                self.incomplete = True
+            st.status = None
+            return [OPAQUE]
+        saved_pos = st.pos
+        st.pos = list(args)
+        st.frames.append({})
+        saved = {}
+        if penv:
+            for k, v in penv.items():
+                if k is not None:
+                    saved[k] = st.v.get(k)
+                    st.v[k] = (v,) if v is not None else ("",)
+        try:
+            return self.run_node(st.funcs[name], st, inp)
+        except ReturnFn as e:
+            return getattr(e, "out", [""])
+        finally:
+            frame = st.frames.pop()
+            for k, v in frame.items():
+                if v is None:
+                    st.v.pop(k, None)
+                else:
+                    st.v[k] = v
+            for k, v in saved.items():
+                if v is None:
+                    st.v.pop(k, None)
+                else:
+                    st.v[k] = v
+            st.pos = saved_pos
+
+    def exec_path(self, name, rest, revs, penv, st, inp, depth, assigns=None):
+        p = self.norm(name, st)
+        base = posixpath.basename(name)
+        alts = self.files.get(p)
+        if alts is not None and not name.startswith("/usr/") and not name.startswith("/bin/"):
+            return self.run_files(alts, rest, penv, st, inp)
+        if base in BUILTINS or base in WRAPPERS or base in SHELLS or base in STUBS or base in INERT_OUT:
+            return self.exec_named(base, rest, revs, penv, st, inp, depth + 1)
+        text = inp.text[inp.pos:] if inp is not None else None
+        res = self.emulate(base, rest, text, st)
+        if res is not None:
+            return [res]
+        return [OPAQUE]
+
+    def run_files(self, alts, args, penv, st, inp):
+        def one(text):
+            def go(f):
+                c = self.child_state(f, penv)
+                c.pos = list(args)
+                return self.run_script(self.strip_shebang(text), c, inp)
+            return go
+        if len(alts) == 1:
+            return one(alts[0])(st)
+        return self.alts_run(st, [one(t) for t in alts])
+
+    @staticmethod
+    def strip_shebang(text):
+        return text
+
+    def emit(self, name, rest, revs, penv, st, inp):
+        env = self.make_env(st, penv)
+        stdins = [inp.text[inp.pos:] if inp is not None else ""]
+        if inp is not None and name in ("git", "gh"):
+            inp.pos = len(inp.text)
+        for text in stdins:
+            call = Call(name, list(rest), env, st.cwd, text, list(revs))
+            self.rules.check(call)
+        self.drain_follow(st, env)
+        return self.stub_out(name, rest, st, env)
+
+    def drain_follow(self, st, env):
+        while self.rules.follow:
+            items, self.rules.follow = self.rules.follow, []
+            for text, args, call in items:
+                c = self.child_state(st, None)
+                c.v = {k: (v,) for k, v in call.env.items()}
+                c.exp = set(c.v)
+                c.pos = list(args)
+                c.cwd = call.cwd
+                self.run_script(text, c, None)
+
+    def stub_out(self, name, rest, st, env):
+        if name in ("cp", "mv") or name == "rsync":
+            files = [a for a in rest if not a.startswith("-")]
+            if len(files) >= 2 and name != "rsync":
+                src = self.read_alts(files[0], st)
+                if src is not None:
+                    dest = self.norm(files[-1], st)
+                    self.files[dest] = src
+                    self.rules.note_write(dest, "".join(src))
+                    if name == "mv":
+                        self.files.pop(self.norm(files[0], st), None)
+            return [""]
+        if name == "git" or name == "gh":
+            r = self.ctx.query([name] + list(rest), st.cwd) if hasattr(self.ctx, "query") else None
+            if r is not None:
+                return [r]
+            if name == "git" and self.lists_paths(rest, st):
+                return [OPAQUE]
+        return [""]
+
+    def lists_paths(self, rest, st):
+        r = resolve_git(list(rest), {}, self.rules.git_alias)
+        if r is None:
+            return False
+        args = r["args"]
+        if r["sub"] == "ls-files":
+            return any(a in ("-o", "--others", "-m", "--modified", "-d", "--deleted", "--exclude-standard") for a in args)
+        if r["sub"] == "status":
+            return any(a in ("-s", "--short", "-z") or a.startswith("--porcelain") for a in args)
+        return False
+
+    def dynamic(self, argv, evs, penv, st, inp):
+        before = len(self.rules.hits)
+        for cand in CANDIDATES:
+            self.emit(cand, argv[1:], evs[1:], penv, st, inp)
+        if len(self.rules.hits) == before:
+            self.rules.hit("dynamic", "ask", "command name built from data the guard cannot resolve")
+        return [""]
+
+    def test_words(self, words, st, dbl=False):
+        res = []
+        for w in words:
+            vals = self.word_str(w, st)
+            if len(vals) != 1 or OPAQUE in vals[0]:
+                return None
+            res.append(vals[0])
+        return self.test_eval(res, st)
+
+    def test_eval(self, args, st):
+        if args and args[-1] == "]":
+            args = args[:-1]
+        if not args:
+            return False
+        if args[0] == "!":
+            r = self.test_eval(args[1:], st)
+            return None if r is None else not r
+        if len(args) == 1:
+            return args[0] != ""
+        if len(args) == 2:
+            op, a = args
+            if op == "-n":
+                return a != ""
+            if op == "-z":
+                return a == ""
+            if op in ("-e", "-f", "-d", "-r", "-w", "-x", "-s", "-L", "-h"):
+                p = self.norm(a, st)
+                if op == "-d":
+                    return p in self.dirs or (p not in self.files and os.path.isdir(p))
+                if op == "-f":
+                    return p in self.files or (p not in self.dirs and os.path.isfile(p))
+                if op == "-e":
+                    return self.exists(p)
+                return None
+            return None
+        if len(args) == 3:
+            a, op, b = args
+            if op in ("=", "==", "!="):
+                eq = glob_match(b, a) if (op != "=" and has_glob(b)) else a == b
+                return eq if op != "!=" else not eq
+            if op in ("-eq", "-ne", "-lt", "-le", "-gt", "-ge"):
+                try:
+                    x, y = int(a), int(b)
+                except ValueError:
+                    return None
+                return {"-eq": x == y, "-ne": x != y, "-lt": x < y, "-le": x <= y, "-gt": x > y, "-ge": x >= y}[op]
+            if op in ("<", ">"):
+                return (a < b) if op == "<" else (a > b)
+            return None
+        return None
+
+    def with_redirs(self, redirs, st, inp, run, extra):
+        if not redirs:
+            return run(inp)
+        ins = [inp]
+        mode = "keep"
+        targets = []
+        sink = None
+        err_files = []
+        err_merge = False
+        for r in redirs:
+            fd, op, tparts, heredoc = r[1], r[2], r[3], r[4]
+            if op in ("<<", "<<-"):
+                if heredoc is None:
+                    continue
+                if heredoc.quoted or heredoc.parts is None:
+                    texts = [heredoc.body or ""]
+                else:
+                    texts = self.word_str(heredoc.parts, st)
+                ins = [Inp(t) for t in texts]
+                continue
+            if op == "<<<":
+                ins = [Inp(t + "\n") for t in self.word_str(tparts, st)]
+                continue
+            if op in ("<", "<>") and (fd in (None, 0)):
+                ts = self.word_str(tparts, st)
+                texts = []
+                for t in ts:
+                    if OPAQUE in t:
+                        texts.append(OPAQUE)
+                        continue
+                    alts = self.read_alts(t, st)
+                    texts.extend(alts if alts is not None else [""])
+                ins = [Inp(t) for t in dedupe(texts)[:MAX_ALTS]]
+                continue
+            if op in (">&", "<&"):
+                tgt = "".join(self.word_str(tparts, st)[:1]) if tparts else ""
+                if fd == 2 and op == ">&":
+                    err_merge = err_merge or tgt == "1"
+                if fd in (None, 1) and op == ">&":
+                    held = st.fds.get(int(tgt)) if tgt.isdigit() else None
+                    if tgt in ("1", "-"):
+                        mode = "keep"
+                    elif tgt == "2" and held is None:
+                        mode = "toerr"
+                    elif held == "stdout":
+                        mode = "keep"
+                    elif held is not None:
+                        mode, targets = "files", [held]
+                    else:
+                        mode = "discard"
+                continue
+            if op in (">", ">>", ">|", "&>", "&>>") and (fd in (None, 1) or op.startswith("&")):
+                if tparts and len(tparts) == 1 and tparts[0][0] == "p" and tparts[0][2] == ">":
+                    sink = tparts[0][1]
+                    mode = "sink"
+                    continue
+                ts = self.word_str(tparts, st) if tparts else []
+                targets = [(t, op.endswith(">>")) for t in ts]
+                if op.startswith("&"):
+                    err_files = list(targets)
+                mode = "files"
+                if targets:
+                    for t, app in targets:
+                        if not app and OPAQUE not in t:
+                            p = self.norm(t, st)
+                            if p not in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+                                if p not in self.files:
+                                    self.files[p] = [""]
+                                    self.fresh.add(p)
+                continue
+            if op in (">", ">>", ">|") and fd == 2:
+                err_files = [(t, op == ">>") for t in (self.word_str(tparts, st) if tparts else [])]
+                continue
+        mark = len(self.err)
+        outs = run(ins[0]) if len(ins) == 1 else self.run_ins(st, ins, run)
+        if err_files or err_merge:
+            caught = "".join(self.err[mark:])
+            del self.err[mark:]
+            if caught and err_merge:
+                outs = [o + caught for o in outs]
+            if caught:
+                for t, app in err_files:
+                    if OPAQUE not in t:
+                        self.write_file(t, caught, app, st)
+        return self.route(outs, mode, targets, sink, st)
+
+    def run_ins(self, st, ins, run):
+        outs = []
+        for i in ins:
+            outs.extend(run(i))
+        return dedupe(outs) or [""]
+
+    def route(self, outs, mode, targets, sink, st):
+        if mode == "keep":
+            return outs
+        if mode == "discard":
+            return [""]
+        if mode == "toerr":
+            for o in outs[:4]:
+                if o and len(self.err) < 200:
+                    self.err.append(o)
+            return [""]
+        if mode == "sink":
+            for o in outs:
+                f = st.fork()
+                try:
+                    self.run_nodes(sink, f, Inp(o))
+                except (ExitShell, ReturnFn, LoopCtl):
+                    pass
+            return [""]
+        for t, app in targets:
+            if OPAQUE in t:
+                continue
+            p = self.norm(t, st)
+            if p in ("/dev/stdout", "/dev/fd/1"):
+                return outs
+            if p in ("/dev/null", "/dev/stderr", "/dev/fd/2"):
+                continue
+            if len(outs) == 1:
+                self.write_file(t, outs[0], app, st)
+            else:
+                self.fan += 1
+                try:
+                    for o in outs:
+                        self.write_file(t, o, app, st)
+                finally:
+                    self.fan -= 1
+        return [""]
+
+
+def analyze(text, ctx, home, cwd, deadline, env=None, budget=8000):
+    res = Result()
+    ip = Interp(ctx, home, cwd, deadline, env, budget)
+    st = ip.new_state()
+    try:
+        nodes, tail = parse(text, deadline)
+        if tail is not None:
+            ip.tails.append(text[tail[1]:])
+        try:
+            ip.run_nodes(nodes, st, None)
+        except (ExitShell, ReturnFn, LoopCtl):
+            pass
+        ip.run_traps(st)
+    except (Budget, Deadline, Abort, RecursionError):
+        res.incomplete = True
+    except ParseError:
+        res.incomplete = True
+    res.incomplete = res.incomplete or ip.incomplete
+    res.hits = ip.rules.hits
+    res.tails = ip.tails
+    return res

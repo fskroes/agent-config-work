@@ -1,0 +1,961 @@
+import posixpath
+import re
+import shlex
+
+import shellawk
+from shellcall import Call, cat
+from shellexpand import OPAQUE, ExitShell, Inp, LoopCtl, ReturnFn
+
+BUILTINS = {
+    ":": "b_true", "true": "b_true", "false": "b_false", "cd": "b_cd", "export": "b_export", "local": "b_declare",
+    "declare": "b_declare", "typeset": "b_declare", "readonly": "b_declare", "unset": "b_unset", "set": "b_set",
+    "shift": "b_shift", "read": "b_read", "eval": "b_eval", "source": "b_source", ".": "b_source", "exec": "b_exec",
+    "command": "b_command", "builtin": "b_builtin", "alias": "b_alias", "unalias": "b_unalias", "trap": "b_trap",
+    "return": "b_return", "exit": "b_exit", "break": "b_break", "continue": "b_continue", "test": "b_test", "[": "b_test",
+    "printf": "b_printf", "let": "b_let", "mapfile": "b_mapfile", "readarray": "b_mapfile", "shopt": "b_shopt",
+    "pushd": "b_pushd", "popd": "b_popd", "tee": "b_tee", "getopts": "b_getopts", "wait": "b_true",
+}
+WRAPPERS = {
+    "env": "w_env", "nohup": "w_plain", "nice": "w_nice", "time": "w_time", "timeout": "w_timeout", "setsid": "w_setsid",
+    "stdbuf": "w_stdbuf", "ionice": "w_ionice", "caffeinate": "w_caffeinate", "arch": "w_arch", "lockf": "w_lockf",
+    "script": "w_script", "sudo": "w_sudo", "doas": "w_sudo", "su": "w_su", "xargs": "w_xargs", "find": "w_find",
+    "chroot": "w_plain", "busybox": "w_plain", "unbuffer": "w_plain", "gtimeout": "w_timeout", "gnice": "w_nice",
+}
+SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh", "mksh", "rbash"))
+SUDO_ARG = frozenset(("-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "-c", "-a"))
+STR = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+MARK = re.compile("\x01(\\d+)\x01")
+PIPE = re.compile(r"\|&|(?<!\|)\|(?!\|)")
+SYSTEM = re.compile(r"\bsystem\s*\(")
+ESC = {"n": "\n", "t": "\t", "\\": "\\", '"': '"', "/": "/", "r": "\r"}
+
+
+def awk_unescape(s):
+    return re.sub(r"\\(.)", lambda m: ESC.get(m.group(1), m.group(1)), s)
+
+
+def awk_strip(script):
+    lits = []
+
+    def keep(m):
+        lits.append(awk_unescape(m.group(1)))
+        return "\x01%d\x01" % (len(lits) - 1)
+    s = STR.sub(keep, script)
+    out, i, n = [], 0, len(s)
+    prev = ""
+    while i < n:
+        ch = s[i]
+        if ch == "/" and (not prev or prev not in "\x01)]$_" and not prev.isalnum()):
+            j = i + 1
+            while j < n and s[j] != "\n" and not (s[j] == "/" and s[j - 1] != "\\"):
+                j += 1
+            if j < n and s[j] == "/":
+                out.append(" ")
+                prev = " "
+                i = j + 1
+                continue
+        out.append(ch)
+        if not ch.isspace():
+            prev = ch
+        i += 1
+    return "".join(out), lits
+
+
+def awk_segment(seg, lits):
+    parts, pos = [], 0
+    for m in MARK.finditer(seg):
+        gap = seg[pos:m.start()]
+        if re.search(r"[\w$]", gap):
+            parts.append(OPAQUE)
+        parts.append(lits[int(m.group(1))])
+        pos = m.end()
+    if re.search(r"[\w$]", seg[pos:]):
+        parts.append(OPAQUE)
+    return "".join(parts)
+
+
+def awk_commands(script):
+    s, lits = awk_strip(script)
+    segs = []
+    for m in SYSTEM.finditer(s):
+        depth, j = 1, m.end()
+        while j < len(s) and depth:
+            depth += (s[j] == "(") - (s[j] == ")")
+            j += 1
+        segs.append(s[m.end():j - 1 if depth == 0 else j])
+    for m in PIPE.finditer(s):
+        right, left = s[m.end():], s[:m.start()]
+        r_end = re.search(r"[;}\n]", right)
+        right = right[:r_end.start()] if r_end else right
+        l_start = max(left.rfind(c) for c in ";{}\n")
+        left = left[l_start + 1:]
+        if m.group(0) == "|&" or re.match(r"\s*getline\b", right):
+            segs.append(left)
+        if m.group(0) == "|&" or not re.match(r"\s*getline\b", right):
+            segs.append(right)
+    return [awk_segment(x, lits) for x in segs if x.strip()]
+
+
+class Builtins:
+    def b_true(self, rest, revs, penv, st, inp, depth):
+        st.status = True
+        return [""]
+
+    def b_false(self, rest, revs, penv, st, inp, depth):
+        st.status = False
+        return [""]
+
+    def b_return(self, rest, revs, penv, st, inp, depth):
+        raise ReturnFn()
+
+    def b_exit(self, rest, revs, penv, st, inp, depth):
+        code = None
+        if rest:
+            try:
+                code = int(rest[0]) & 255
+            except ValueError:
+                code = None
+        e = ExitShell(code)
+        raise e
+
+    def b_break(self, rest, revs, penv, st, inp, depth):
+        raise LoopCtl("break", self.loop_n(rest))
+
+    def b_continue(self, rest, revs, penv, st, inp, depth):
+        raise LoopCtl("continue", self.loop_n(rest))
+
+    @staticmethod
+    def loop_n(rest):
+        try:
+            return max(1, int(rest[0])) if rest else 1
+        except ValueError:
+            return 1
+
+    def b_cd(self, rest, revs, penv, st, inp, depth):
+        args = [a for a in rest if a not in ("-L", "-P", "-e", "-@", "--")]
+        if not args:
+            h = st.get("HOME")
+            target = h[0] if h else self.home
+        elif args[0] == "-":
+            target = st.oldpwd
+        else:
+            target = args[0]
+        if OPAQUE in target:
+            st.status = None
+            return [""]
+        p = self.norm(target, st)
+        known = p in self.dirs or p == "/" or (p not in self.files and __import__("os").path.isdir(p))
+        st.oldpwd = st.cwd
+        st.cwd = p
+        st.v["PWD"] = (p,)
+        st.v["OLDPWD"] = (st.oldpwd,)
+        st.status = True if known else None
+        return [""]
+
+    def b_pushd(self, rest, revs, penv, st, inp, depth):
+        return self.b_cd([a for a in rest if not a.startswith("-") or a == "-"][:1], [], penv, st, inp, depth)
+
+    def b_popd(self, rest, revs, penv, st, inp, depth):
+        return self.b_cd([st.oldpwd], [], penv, st, inp, depth)
+
+    def b_export(self, rest, revs, penv, st, inp, depth):
+        unexport = False
+        for a in rest:
+            if a in ("-n",):
+                unexport = True
+                continue
+            if a.startswith("-") and not "=" in a:
+                continue
+            name, eq, val = a.partition("=")
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?", name):
+                continue
+            plus = name.endswith("+")
+            name = name.rstrip("+")
+            if eq:
+                if plus:
+                    old = st.get(name) or ("",)
+                    st.setv(name, [o + val for o in old])
+                else:
+                    st.setv(name, (val,))
+            if unexport:
+                st.exp.discard(name)
+            else:
+                st.exp.add(name)
+                if name not in st.v:
+                    st.v[name] = ("",)
+        st.status = True
+        return [""]
+
+    def b_declare(self, rest, revs, penv, st, inp, depth):
+        flags = set()
+        names = []
+        for a in rest:
+            if a.startswith("-") and len(a) > 1 and not names:
+                flags.update(a[1:])
+            elif a.startswith("+") and len(a) > 1 and not names:
+                continue
+            else:
+                names.append(a)
+        local = bool(st.frames) and "g" not in flags
+        for a in names:
+            name, eq, val = a.partition("=")
+            plus = name.endswith("+")
+            name = name.rstrip("+")
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                continue
+            if local and name not in st.frames[-1]:
+                st.frames[-1][name] = st.v.get(name)
+            if "A" in flags:
+                st.assoc.add(name)
+            if eq:
+                if plus:
+                    old = st.get(name) or ("",)
+                    st.setv(name, [o + val for o in old])
+                else:
+                    st.setv(name, (val,))
+            elif name not in st.v and name not in st.arr:
+                st.v[name] = ("",)
+            if "x" in flags:
+                st.exp.add(name)
+        st.status = True
+        return [""]
+
+    def b_unset(self, rest, revs, penv, st, inp, depth):
+        funcs = "-f" in rest
+        for a in rest:
+            if a.startswith("-"):
+                continue
+            if funcs:
+                st.funcs.pop(a, None)
+                continue
+            m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\[([^\]]*)\]", a)
+            if m:
+                st.arr.get(m.group(1), {}).pop(m.group(2), None)
+                continue
+            st.v.pop(a, None)
+            st.arr.pop(a, None)
+            st.exp.discard(a)
+        st.status = True
+        return [""]
+
+    def b_set(self, rest, revs, penv, st, inp, depth):
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "--":
+                st.pos = list(rest[i + 1:])
+                break
+            if len(a) > 1 and a[0] in "-+":
+                on = a[0] == "-"
+                for c in a[1:]:
+                    if c == "f":
+                        (st.opts.add if on else st.opts.discard)("noglob")
+                    elif c == "o" and i + 1 < len(rest):
+                        i += 1
+                        if rest[i] == "noglob":
+                            (st.opts.add if on else st.opts.discard)("noglob")
+                i += 1
+                continue
+            st.pos = list(rest[i:])
+            break
+        st.status = True
+        return [""]
+
+    def b_shift(self, rest, revs, penv, st, inp, depth):
+        try:
+            n = int(rest[0]) if rest else 1
+        except ValueError:
+            n = 1
+        if n > len(st.pos):
+            st.status = False
+        else:
+            st.pos = st.pos[n:]
+            st.status = True
+        return [""]
+
+    def b_shopt(self, rest, revs, penv, st, inp, depth):
+        on = "-s" in rest
+        off = "-u" in rest
+        for a in rest:
+            if not a.startswith("-"):
+                if on:
+                    st.opts.add("shopt:" + a)
+                elif off:
+                    st.opts.discard("shopt:" + a)
+        st.status = None
+        return [""]
+
+    def b_getopts(self, rest, revs, penv, st, inp, depth):
+        if len(rest) >= 2:
+            st.setv(rest[1], (OPAQUE,))
+            st.setv("OPTARG", (OPAQUE,))
+        st.status = None
+        return [""]
+
+    def b_read(self, rest, revs, penv, st, inp, depth):
+        names, delim, arr, raw = [], "\n", None, False
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "--":
+                names.extend(rest[i + 1:])
+                break
+            if a.startswith("-") and len(a) > 1 and not names:
+                j = 1
+                while j < len(a):
+                    c = a[j]
+                    if c in "pdnNtua":
+                        if j + 1 < len(a):
+                            val = a[j + 1:]
+                        else:
+                            val = rest[i + 1] if i + 1 < len(rest) else ""
+                            i += 1
+                        if c == "d":
+                            delim = val[:1] or "\0"
+                        elif c == "a":
+                            arr = val
+                        break
+                    if c == "r":
+                        raw = True
+                    j += 1
+            else:
+                names.append(a)
+            i += 1
+        if not names and arr is None:
+            names = ["REPLY"]
+        if inp is None:
+            for n in names:
+                st.setv(n, (OPAQUE,))
+            if arr:
+                st.arr[arr] = {"0": OPAQUE}
+            st.status = None
+            return [""]
+        line = inp.line(delim)
+        if line is None:
+            for n in names:
+                st.setv(n, ("",))
+            st.status = False
+            return [""]
+        st.status = True
+        if not raw:
+            line = re.sub(r"\\(.)", r"\1", line)
+        if arr is not None:
+            st.arr[arr] = {str(k): v for k, v in enumerate(line.split())}
+            return [""]
+        if names == ["REPLY"]:
+            st.setv("REPLY", (line,))
+            return [""]
+        ifs = penv["IFS"] if penv and "IFS" in penv else self.ifs(st)
+        if ifs == " \t\n":
+            pieces = line.strip(" \t\n").split(None, len(names) - 1) if len(names) > 1 else [line.strip(" \t\n")]
+        elif not ifs:
+            pieces = [line]
+        else:
+            pieces = re.split("[" + re.escape(ifs) + "]", line, maxsplit=len(names) - 1)
+        for k, n in enumerate(names):
+            st.setv(n, (pieces[k] if k < len(pieces) else "",))
+        return [""]
+
+    def b_mapfile(self, rest, revs, penv, st, inp, depth):
+        names = [a for a in rest if not a.startswith("-")]
+        name = names[-1] if names else "MAPFILE"
+        data = inp.rest() if inp is not None else OPAQUE
+        if OPAQUE in data:
+            st.arr[name] = {"0": OPAQUE}
+        else:
+            lines = data.split("\n")
+            if lines and lines[-1] == "":
+                lines.pop()
+            st.arr[name] = {str(k): v for k, v in enumerate(lines)}
+        st.status = True
+        return [""]
+
+    def b_test(self, rest, revs, penv, st, inp, depth):
+        if any(OPAQUE in a for a in rest):
+            st.status = None
+        else:
+            st.status = self.test_eval(list(rest), st)
+        return [""]
+
+    def b_let(self, rest, revs, penv, st, inp, depth):
+        val = None
+        for a in rest:
+            if OPAQUE in a:
+                st.status = None
+                return [""]
+            try:
+                val = self.arith_int(a, st)
+            except (ValueError, RecursionError, OverflowError, ZeroDivisionError):
+                st.status = None
+                return [""]
+        st.status = None if val is None else val != 0
+        return [""]
+
+    def b_printf(self, rest, revs, penv, st, inp, depth):
+        if rest and rest[0] == "-v" and len(rest) >= 3:
+            name = rest[1]
+            res = self.emulate("printf", rest[2:], None, st)
+            st.setv(re.sub(r"\[.*", "", name), (res if res is not None else OPAQUE,))
+            st.status = None
+            return [""]
+        res = self.emulate("printf", rest, None, st)
+        return [res if res is not None else OPAQUE]
+
+    def b_tee(self, rest, revs, penv, st, inp, depth):
+        append = "-a" in rest
+        files = [a for a in rest if not a.startswith("-")]
+        text = inp.rest() if inp is not None else ""
+        for f in files:
+            if OPAQUE not in f:
+                self.write_file(f, text, append, st)
+        st.status = None
+        return [text]
+
+    def b_eval(self, rest, revs, penv, st, inp, depth):
+        text = " ".join(rest)
+        return self.run_script(text, st, inp)
+
+    def b_source(self, rest, revs, penv, st, inp, depth):
+        if not rest:
+            st.status = False
+            return [""]
+        path = rest[0]
+        args = rest[1:] if len(rest) > 1 else None
+        if path == "/dev/stdin" and inp is not None:
+            return self.run_script(inp.rest(), st, None, args)
+        if OPAQUE in path:
+            return self.run_script(OPAQUE, st, inp, args)
+        alts = self.files.get(self.norm(path, st))
+        if alts is None:
+            st.status = None
+            return [""]
+        if len(alts) == 1:
+            return self.run_script(alts[0], st, inp, args)
+        return self.alts_run(st, [(lambda f, t=t: self.run_script(t, f, inp, args)) for t in alts])
+
+    def b_exec(self, rest, revs, penv, st, inp, depth):
+        if not rest:
+            st.status = True
+            return [""]
+        a = list(rest)
+        while a and a[0].startswith("-") and a[0] in ("-c", "-l"):
+            a = a[1:]
+        if a[:1] == ["-a"]:
+            a = a[2:]
+        if not a:
+            return [""]
+        try:
+            outs = self.exec_cmd(a, revs[len(rest) - len(a):], penv, st, inp, depth + 1, None, 2)
+        except (ExitShell, ReturnFn, LoopCtl):
+            raise
+        e = ExitShell(st.status)
+        e.out = outs
+        raise e
+
+    def b_command(self, rest, revs, penv, st, inp, depth):
+        a, k = list(rest), 0
+        while a and a[0].startswith("-") and a[0] != "-":
+            if a[0] in ("-v", "-V"):
+                names = [x for x in a[1:] if not x.startswith("-")]
+                st.status = None
+                return ["".join("/usr/bin/%s\n" % n for n in names)]
+            if a[0] == "--":
+                a = a[1:]
+                break
+            a = a[1:]
+            k += 1
+        if not a:
+            st.status = True
+            return [""]
+        return self.exec_cmd(a, revs[len(rest) - len(a):], penv, st, inp, depth + 1, None, 2)
+
+    def b_builtin(self, rest, revs, penv, st, inp, depth):
+        if not rest:
+            return [""]
+        name = rest[0]
+        b = BUILTINS.get(name)
+        if b is None:
+            st.status = False
+            return [""]
+        return getattr(self, b)(rest[1:], revs[1:], penv, st, inp, depth)
+
+    def b_alias(self, rest, revs, penv, st, inp, depth):
+        for a in rest:
+            name, eq, val = a.partition("=")
+            if eq and not name.startswith("-"):
+                st.aliases[name] = val
+        st.status = True
+        return [""]
+
+    def b_unalias(self, rest, revs, penv, st, inp, depth):
+        if "-a" in rest:
+            st.aliases.clear()
+        for a in rest:
+            st.aliases.pop(a, None)
+        st.status = True
+        return [""]
+
+    def b_trap(self, rest, revs, penv, st, inp, depth):
+        a = [x for x in rest if x not in ("-p", "-l", "--")]
+        if len(a) >= 2:
+            if a[0] == "-":
+                for s in a[1:]:
+                    st.traps.pop(s.upper(), None)
+            elif a[0]:
+                for s in a[1:]:
+                    st.traps[s.upper()] = a[0]
+        st.status = True
+        return [""]
+
+    def fire_trap(self, st, sig):
+        text = st.traps.get(sig)
+        if not text or sig in self.firing:
+            return
+        saved = st.status
+        self.firing.add(sig)
+        try:
+            self.run_script(text, st, None)
+        except (ExitShell, ReturnFn, LoopCtl):
+            pass
+        finally:
+            self.firing.discard(sig)
+            st.status = saved
+
+    def run_traps(self, st):
+        traps, st.traps = st.traps, {}
+        for sig, text in traps.items():
+            f = st.fork()
+            try:
+                self.run_script(text, f, None)
+            except (ExitShell, ReturnFn, LoopCtl):
+                pass
+
+    def plain_inner(self, rest, revs, k, penv, st, inp, depth):
+        if k >= len(rest):
+            st.status = True
+            return [""]
+        return self.exec_cmd(rest[k:], revs[k:], penv, st, inp, depth + 1, None, 2)
+
+    def w_plain(self, rest, revs, penv, st, inp, depth):
+        return self.plain_inner(rest, revs, 0, penv, st, inp, depth)
+
+    def skip_flags(self, rest, with_arg):
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "--":
+                return i + 1
+            if not a.startswith("-") or a == "-":
+                return i
+            if a in with_arg or (a[:2] in with_arg and len(a) == 2):
+                i += 2
+            else:
+                i += 1
+        return i
+
+    def w_nice(self, rest, revs, penv, st, inp, depth):
+        i = 0
+        while i < len(rest) and rest[i].startswith("-") and rest[i] != "--":
+            i += 2 if rest[i] == "-n" else 1
+        if i < len(rest) and rest[i] == "--":
+            i += 1
+        return self.plain_inner(rest, revs, i, penv, st, inp, depth)
+
+    def w_time(self, rest, revs, penv, st, inp, depth):
+        return self.plain_inner(rest, revs, self.skip_flags(rest, ("-o", "-f")), penv, st, inp, depth)
+
+    def w_setsid(self, rest, revs, penv, st, inp, depth):
+        return self.plain_inner(rest, revs, self.skip_flags(rest, ()), penv, st, inp, depth)
+
+    def w_stdbuf(self, rest, revs, penv, st, inp, depth):
+        return self.plain_inner(rest, revs, self.skip_flags(rest, ("-i", "-o", "-e")), penv, st, inp, depth)
+
+    def w_ionice(self, rest, revs, penv, st, inp, depth):
+        return self.plain_inner(rest, revs, self.skip_flags(rest, ("-c", "-n", "-p", "-P", "-u")), penv, st, inp, depth)
+
+    def w_caffeinate(self, rest, revs, penv, st, inp, depth):
+        return self.plain_inner(rest, revs, self.skip_flags(rest, ("-t", "-w")), penv, st, inp, depth)
+
+    def w_arch(self, rest, revs, penv, st, inp, depth):
+        return self.plain_inner(rest, revs, self.skip_flags(rest, ("-e",)), penv, st, inp, depth)
+
+    def w_timeout(self, rest, revs, penv, st, inp, depth):
+        i = self.skip_flags(rest, ("-s", "-k", "--signal", "--kill-after"))
+        return self.plain_inner(rest, revs, i + 1, penv, st, inp, depth)
+
+    def w_lockf(self, rest, revs, penv, st, inp, depth):
+        i = self.skip_flags(rest, ("-t",))
+        return self.plain_inner(rest, revs, i + 1, penv, st, inp, depth)
+
+    def w_script(self, rest, revs, penv, st, inp, depth):
+        i, cmd = 0, None
+        while i < len(rest) and rest[i].startswith("-") and rest[i] != "--":
+            if rest[i] == "-c" and i + 1 < len(rest):
+                cmd = rest[i + 1]
+                i += 2
+                continue
+            i += 2 if rest[i] in ("-t", "-T", "-I", "-O", "-B", "-E", "-m", "-o", "-s") else 1
+        if cmd is not None:
+            return self.shell_cmd("sh", ["-c", cmd], penv, st, inp, depth)
+        return self.plain_inner(rest, revs, i + 1, penv, st, inp, depth)
+
+    def w_env(self, rest, revs, penv, st, inp, depth):
+        pe = dict(penv or {})
+        a = list(rest)
+        i = 0
+        cwd = None
+        while i < len(a):
+            x = a[i]
+            if x == "--":
+                i += 1
+                break
+            if x in ("-i", "-", "--ignore-environment"):
+                pe = {None: True}
+            elif x in ("-u", "--unset") and i + 1 < len(a):
+                pe[a[i + 1]] = None
+                i += 1
+            elif x.startswith("--unset="):
+                pe[x[8:]] = None
+            elif x in ("-C", "--chdir") and i + 1 < len(a):
+                cwd = a[i + 1]
+                i += 1
+            elif x.startswith("--chdir="):
+                cwd = x[8:]
+            elif x in ("-S", "--split-string") and i + 1 < len(a):
+                try:
+                    a[i + 1:i + 2] = shlex.split(a[i + 1])
+                except ValueError:
+                    a[i + 1:i + 2] = a[i + 1].split()
+            elif x.startswith("--split-string=") or (x.startswith("-S") and len(x) > 2):
+                text = x.split("=", 1)[1] if x.startswith("--") else x[2:]
+                try:
+                    a[i:i + 1] = ["-S", text]
+                    continue
+                except ValueError:
+                    pass
+            elif x in ("-P",) and i + 1 < len(a):
+                i += 1
+            elif x.startswith("-") and len(x) > 1 and "=" not in x:
+                if "i" in x[1:]:
+                    pe = {None: True}
+            elif "=" in x and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", x):
+                k, _, v = x.partition("=")
+                pe[k] = v
+            else:
+                break
+            i += 1
+        if i >= len(a):
+            env = self.make_env(st, pe)
+            st.status = True
+            return ["".join("%s=%s\n" % kv for kv in env.items())]
+        if cwd is not None:
+            f = st.fork()
+            f.cwd = self.norm(cwd, st)
+            try:
+                return self.exec_cmd(a[i:], [False] * (len(a) - i), pe, f, inp, depth + 1, None, 2)
+            finally:
+                st.status = f.status
+        evs = [False] * (len(a) - i)
+        return self.exec_cmd(a[i:], evs, pe, st, inp, depth + 1, None, 2)
+
+    def w_sudo(self, rest, revs, penv, st, inp, depth):
+        name = "sudo"
+        env = self.make_env(st, penv)
+        self.rules.check(Call("sudo", list(rest), env, st.cwd, "", list(revs)))
+        i, shell = 0, False
+        while i < len(rest):
+            a = rest[i]
+            if a == "--":
+                i += 1
+                break
+            if a in ("-s", "-i", "--shell", "--login"):
+                shell = True
+                i += 1
+                continue
+            if a in SUDO_ARG:
+                i += 2
+                continue
+            if a.startswith("-") and len(a) > 1:
+                if a[1] == "-" or not any(c in a[1:] for c in "ugpCDRTUrtca" if a[1:].endswith(c)):
+                    i += 1
+                    continue
+                i += 2 if a[-1] in "ugpCDRTUrtca" else 1
+                continue
+            if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", a):
+                i += 1
+                continue
+            break
+        if i >= len(rest):
+            st.status = True
+            return [""]
+        if shell:
+            return self.shell_cmd("sh", ["-c", " ".join(rest[i:])], penv, st, inp, depth)
+        return self.exec_cmd(rest[i:], list(revs[i:]), penv, st, inp, depth + 1, None, 2)
+
+    def w_su(self, rest, revs, penv, st, inp, depth):
+        for k, a in enumerate(rest):
+            if a == "-c" and k + 1 < len(rest):
+                return self.shell_cmd("sh", ["-c", rest[k + 1]], penv, st, inp, depth)
+            if re.fullmatch(r"-[a-z]*c", a) and k + 1 < len(rest):
+                return self.shell_cmd("sh", ["-c", rest[k + 1]], penv, st, inp, depth)
+        st.status = None
+        return [""]
+
+    def w_xargs(self, rest, revs, penv, st, inp, depth):
+        i = 0
+        nul, delim, repl, per, lines_mode, afile = False, None, None, None, None, None
+        while i < len(rest):
+            a = rest[i]
+            if a == "--":
+                i += 1
+                break
+            if not a.startswith("-") or a == "-":
+                break
+            key, eq, val = a.partition("=")
+            if a == "-0" or a == "--null":
+                nul = True
+            elif a in ("-I", "-J", "-i") or key in ("--replace",):
+                if a == "-i" or key == "--replace":
+                    repl = val or "{}"
+                elif i + 1 < len(rest):
+                    repl = rest[i + 1]
+                    i += 1
+            elif a[:2] in ("-I", "-J") and len(a) > 2:
+                repl = a[2:]
+            elif a in ("-n", "--max-args", "-L", "--max-lines", "-s", "-P", "-E", "-e", "-d", "-a", "-R", "-S"):
+                if i + 1 < len(rest):
+                    v = rest[i + 1]
+                    i += 1
+                    if a in ("-n", "--max-args"):
+                        per = self.to_n(v)
+                    elif a in ("-L", "--max-lines"):
+                        lines_mode = self.to_n(v)
+                    elif a == "-d":
+                        delim = v
+                    elif a == "-a":
+                        afile = v
+            elif key in ("--max-args",):
+                per = self.to_n(val)
+            elif key in ("--delimiter",):
+                delim = val
+            elif re.fullmatch(r"-[nLsPEdaRS].+", a):
+                if a[1] == "n":
+                    per = self.to_n(a[2:])
+                elif a[1] == "L":
+                    lines_mode = self.to_n(a[2:])
+                elif a[1] == "d":
+                    delim = a[2:]
+            i += 1
+        cmd = list(rest[i:]) or ["echo"]
+        if afile is not None:
+            alts = self.read_alts(afile, st)
+            text = alts[0] if alts else ""
+        elif inp is not None:
+            text = inp.rest()
+        else:
+            text = ""
+        st.status = None
+        if not text.strip(" \t\n\0") and OPAQUE not in text:
+            return [""]
+        if OPAQUE in text:
+            items = [OPAQUE]
+        elif nul:
+            items = [x for x in text.split("\0") if x != ""]
+        elif delim is not None:
+            d = delim.encode().decode("unicode_escape") if delim.startswith("\\") else delim
+            items = [x for x in text.split(d) if x != ""]
+        elif repl is not None or lines_mode is not None:
+            items = [x.strip() for x in text.split("\n") if x.strip()]
+        else:
+            try:
+                items = shlex.split(text)
+            except ValueError:
+                items = text.split()
+        batches = []
+        if repl is not None:
+            for it in items:
+                batches.append([c.replace(repl, it) for c in cmd])
+        else:
+            size = per or lines_mode or 0
+            if repl is None and lines_mode and not per:
+                items = [[x] for x in items]
+                items = [" ".join(items[k:k + lines_mode]) for k in range(0, len(items), lines_mode)]
+                items = [y for x in items for y in shlex.split(x)] if False else items
+            if size and len(items) > size:
+                chunks = [items[k:k + size] for k in range(0, len(items), size)]
+            else:
+                chunks = [items]
+            for ch in chunks[:8]:
+                batches.append(cmd + ch)
+        outs = [""]
+        for b in batches[:16]:
+            outs = cat(outs, self.exec_cmd(b, [False] * len(b), penv, st, None, depth + 1, None, 2))
+        return outs
+
+    @staticmethod
+    def to_n(v):
+        try:
+            return max(0, int(v))
+        except ValueError:
+            return 0
+
+    def w_find(self, rest, revs, penv, st, inp, depth):
+        i = 0
+        starts = []
+        while i < len(rest) and rest[i] in ("-H", "-L", "-P", "-E", "-X", "-x", "-d", "-s"):
+            i += 1
+        while i < len(rest) and (not rest[i].startswith("-") or rest[i] == "-") and rest[i] not in ("(", "!", ")"):
+            starts.append(rest[i])
+            i += 1
+        starts = starts or ["."]
+        values = list(starts)
+        for s in starts[:2]:
+            d = self.norm(s, st)
+            for name in self.listdir(d)[:8]:
+                values.append(posixpath.join(s, name))
+        outs = [""]
+        ran = False
+        j = i
+        while j < len(rest):
+            if rest[j] in ("-exec", "-execdir", "-ok", "-okdir"):
+                k = j + 1
+                while k < len(rest) and rest[k] not in (";", "+"):
+                    k += 1
+                cmd = rest[j + 1:k]
+                plus = k < len(rest) and rest[k] == "+"
+                j = k
+                ran = True
+                if not cmd:
+                    j += 1
+                    continue
+                if plus:
+                    inv = []
+                    for c in cmd:
+                        if c == "{}":
+                            inv.extend(values)
+                        else:
+                            inv.append(c)
+                    invs = [inv]
+                else:
+                    invs = [[c.replace("{}", v) for c in cmd] for v in values[:6]]
+                for inv in invs:
+                    outs = cat(outs, self.exec_cmd(inv, [False] * len(inv), penv, st, None, depth + 1, None, 2))
+            elif rest[j] == "-delete":
+                        self.rules.check(Call("rm", ["-rf"] + list(starts), self.make_env(st, penv), st.cwd, "", [False] * (1 + len(starts))))
+            j += 1
+        st.status = None
+        if not ran or outs == [""]:
+            return [OPAQUE] if any(a in ("-print", "-print0") for a in rest) or not ran else outs
+        return outs
+
+    def awk_exec(self, args, st, stdin=None):
+        sep, script, files, assigns = shellawk.parse_args(args, lambda f: (self.read_alts(f, st) or [None])[0] or "")
+        if script is None or OPAQUE in script:
+            return
+        data = "".join((self.read_alts(f, st) or [""])[0] or "" for f in files) if files else (stdin or "")
+        mini = shellawk.run(script, sep, assigns, data)
+        if mini is not None:
+            for cmd, text in mini[1]:
+                self.awk_sh(cmd, Inp(text), st)
+            for cmd in mini[2]:
+                self.awk_sh(cmd, None, st)
+            return
+        for text in awk_commands(script):
+            bare = text.replace(OPAQUE, "").strip()
+            if not bare:
+                self.rules.hit("dynamic", "ask", "awk runs a command the guard cannot resolve")
+                continue
+            self.awk_sh(text, None, st)
+
+    def awk_sh(self, text, inp, st):
+        if OPAQUE in text and not text.replace(OPAQUE, "").strip():
+            self.rules.hit("dynamic", "ask", "awk runs a command the guard cannot resolve")
+            return
+        c = self.child_state(st, None)
+        try:
+            self.run_script(text, c, inp)
+        except (ExitShell, ReturnFn, LoopCtl):
+            pass
+
+    def shell_cmd(self, name, rest, penv, st, inp, depth):
+        i, cflag, interactive, login, noexec = 0, False, False, False, False
+        while i < len(rest):
+            a = rest[i]
+            if a == "--":
+                i += 1
+                break
+            if a in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+                i += 2
+                continue
+            if a == "-n":
+                noexec = True
+                i += 1
+                continue
+            if a.startswith("--"):
+                login = login or a == "--login"
+                i += 1
+                continue
+            if a[:1] in "-+" and len(a) > 1:
+                if a[0] == "-":
+                    cflag = cflag or "c" in a[1:]
+                    interactive = interactive or "i" in a[1:]
+                    login = login or "l" in a[1:]
+                i += 1
+                continue
+            break
+        if noexec:
+            st.status = True
+            return [""]
+        text, args, arg0 = None, [], "bash"
+        if cflag:
+            if i < len(rest):
+                text = rest[i]
+                args = rest[i + 2:]
+                arg0 = rest[i + 1] if i + 1 < len(rest) else "bash"
+            else:
+                text = ""
+        elif i < len(rest) and rest[i] != "-":
+            alts = self.files.get(self.norm(rest[i], st))
+            if alts is None:
+                st.status = None
+                return [""]
+            args = rest[i + 1:]
+            arg0 = rest[i]
+            if len(alts) == 1:
+                text = alts[0]
+            else:
+                return self.alts_run(st, [(lambda f, t=t: self.run_child(t, f, penv, inp, args, interactive, login, arg0)) for t in alts])
+        else:
+            text = inp.rest() if inp is not None else ""
+            if inp is None:
+                st.status = None
+                return [""]
+        return self.run_child(text, st, penv, inp, args, interactive, login, arg0)
+
+    def run_child(self, text, st, penv, inp, args, interactive, login, arg0="bash"):
+        c = self.child_state(st, penv)
+        c.pos = list(args)
+        c.arg0 = arg0
+        outs = [""]
+        env = c.v
+        pre = []
+        if "BASH_ENV" in env and env["BASH_ENV"][0] and not interactive:
+            pre.append(env["BASH_ENV"][0])
+        if interactive:
+            pre.append(self.home + "/.bashrc")
+        if login:
+            pre.extend((self.home + "/.bash_profile", self.home + "/.profile"))
+        try:
+            for path in pre:
+                alts = self.files.get(self.norm(path, c))
+                if alts:
+                    outs = cat(outs, self.run_script(alts[0], c, None))
+            outs = cat(outs, self.run_script(text, c, inp))
+        except (ExitShell, ReturnFn, LoopCtl) as e:
+            outs = cat(outs, getattr(e, "out", [""]))
+        try:
+            self.run_traps(c)
+        except (ExitShell, ReturnFn, LoopCtl):
+            pass
+        st.status = c.status
+        return outs

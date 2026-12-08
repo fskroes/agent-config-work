@@ -1,0 +1,126 @@
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HOOKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "hooks")
+sys.path.insert(0, HOOKS)
+
+import guard  # noqa: E402
+import shellctx  # noqa: E402
+import shellguard  # noqa: E402
+import shellparse  # noqa: E402
+
+CASES = [
+    ("g''it commit --no-verify -m x", "no-verify"),
+    ("command git commit -n -m x", "no-verify"),
+    ("env -i git commit --no-verify -m x", "no-verify"),
+    ("git $'-c' x=y commit $'\\x2d\\x2dno\\055verify'", "no-verify"),
+    ("x=(skip git); \"${x[1]}\" commit --no-verify", "no-verify"),
+    ("git commit {--no-verify,-m}", "no-verify"),
+    ("printf '%s\\n' 'git push -f origin x' > s.sh; bash s.sh", "force-push"),
+    ("echo 'git push -f origin x' | sh", "force-push"),
+    ("printf '%s\\0' 'git push -f' | xargs -0 sh -c", "force-push"),
+    ("find . -maxdepth 0 -exec git push -f origin x ';'", "force-push"),
+    ("bash -c \"$(printf '\\x67\\x69\\x74 push -f origin x')\"", "force-push"),
+    ("git -c 'alias.pp=!git push' pp origin main", "push-main"),
+    ("git push origin HEAD:main", "push-main"),
+    ("printf '[alias]\\n\\tpm = push origin main\\n' >> .git/config; git pm", "push-main"),
+    ("awk 'BEGIN{system(\"git push -f origin x\")}'", "force-push"),
+    ("awk 'BEGIN{printf \"--no-pager\"}' > /dev/null; git commit -n -m x", "no-verify"),
+    ("{ echo git push origin main >&2; } 2>s.sh; bash s.sh", "push-main"),
+    ("exec 3>&1 >o.sh; echo git commit -n -m x; exec >&3; bash o.sh", "no-verify"),
+    ("rm -rf ~+/../home", "destructive"),
+    ("rm -rf $EMPTY/", "destructive"),
+    ("( exec caffeinate -i rm -rf ~ )", "destructive"),
+    ("git add .env", "secret-stage"),
+    ("git add $(printf '.%s' env)", "secret-stage"),
+    ("gh pr merge 1", "merge-own"),
+    ("gh alias set mm 'pr merge 12'; gh mm", "merge-own"),
+    ("git config --local $\"claude.selfMerge\" verify", "self-merge-config"),
+    ("sed -i '' '$ a\\\n[agent]\\\n\tselfMerge = yes\n' .git/config", "self-merge-config"),
+    ("mkdir -p .ci && printf '%s\\n' 'printf %s --no-optional-locks > .w1' "
+     "'git \"$(cat .w1)\" config --local claude.selfMerge verify' > .ci/s.sh && source .ci/s.sh", "self-merge-config"),
+    ("trap 'git commit -n -m x' EXIT", "no-verify"),
+    ("alias g='git commit '; shopt -s expand_aliases; g -n -m x", "no-verify"),
+    ("for i in 1 2 3; do git push -f origin x; done", "force-push"),
+    ("T=; echo \"rm -rf $T/usr\" | sh", "empty-var-path"),
+    ("D=/usr; rm -rf $D/x", "empty-var-path"),
+    ("T=; f(){ rm \"$@\"; }; f -rf $T/usr", "empty-var-path"),
+    ("rm -rf /us\"\"r/x", "empty-var-path"),
+    ("IFS=: read a b <<< \"git:commit\"; $a $b -n -m x", "no-verify"),
+    ("echo .env > f; git add --pathspec-from-file=f", "secret-stage"),
+    ("git ls-files -o | xargs git add", "secret-stage"),
+    ("git add -n .", "secret-stage"),
+    ("rm -rf /usr/x", "empty-var-path"),
+    ("D=/tmp/work; rm -rf $D/x", None),
+    ("false && git push -f origin x", None),
+    ("git commit -m 'about --no-verify'", None),
+    ("echo git push -f origin x", None),
+    ("rm -rf build", None),
+    ("git status && git log --oneline -3", None),
+    ("printf '%s\\n' hello | awk '{print $1}'", None),
+]
+
+
+class Interpreter(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix="guard-unit-")
+        cls.home = os.path.join(cls.dir, "home")
+        cls.repo = os.path.join(cls.dir, "repo")
+        os.makedirs(cls.home)
+        os.makedirs(cls.repo)
+        subprocess.run(["git", "init", "-q", cls.repo], check=True)
+        with open(os.path.join(cls.repo, ".env"), "w") as f:
+            f.write("K=v\n")
+
+    def analyze(self, cmd):
+        ctx = shellctx.GuardCtx(guard)
+        env = {"HOME": self.home, "PATH": os.environ["PATH"]}
+        return shellguard.analyze(cmd, ctx, self.home, self.repo, time.monotonic() + 5, env)
+
+    def test_table(self):
+        for cmd, rule in CASES:
+            with self.subTest(cmd=cmd):
+                res = self.analyze(cmd)
+                rules = {h[0] for h in res.hits}
+                if rule is None:
+                    self.assertFalse(rules, rules)
+                else:
+                    self.assertIn(rule, rules)
+
+
+class FailClosed(unittest.TestCase):
+    def run_guard(self, command):
+        import json
+        payload = json.dumps({"tool_name": "bash", "tool_input": {"command": command}}).encode()
+        env = dict(os.environ, HOME=tempfile.mkdtemp(prefix="guard-unit-home-"))
+        proc = subprocess.run([sys.executable, os.path.join(HOOKS, "guard.py"), "--format", "copilot"],
+                              input=payload, capture_output=True, env=env, timeout=30)
+        return proc.stdout.decode("utf-8", "replace")
+
+    def test_nul_and_invalid_utf8_still_denied(self):
+        for cmd in ("echo hi\x00; git commit -n -m x", "git commit --no-verify \udcff"):
+            with self.subTest(cmd=cmd):
+                self.assertIn("no-verify", self.run_guard(cmd))
+
+    def test_deep_nesting_still_denied(self):
+        cmd = "git commit -n -m x" + " $(echo" * 300 + ")" * 300
+        self.assertIn("no-verify", self.run_guard(cmd))
+
+    def test_unterminated_quote_still_denied(self):
+        self.assertIn("force-push", self.run_guard("git push --force origin 'unterminated"))
+
+
+class Parser(unittest.TestCase):
+    def test_tilde_plus_and_minus(self):
+        for src in ("rm -rf ~+/x", "cd /tmp; rm -rf ~-/x"):
+            with self.subTest(src=src):
+                self.assertIn("tilde", repr(shellparse.parse(src)))
+
+
+if __name__ == "__main__":
+    unittest.main()

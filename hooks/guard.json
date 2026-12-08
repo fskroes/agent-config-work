@@ -4,7 +4,7 @@
     "PreToolUse": [
       {
         "type": "command",
-        "bash": "python3 \"$HOME/.copilot/hooks/guard.py\" --format copilot || true",
+        "bash": "python3 \"$HOME/.copilot/hooks/guard.py\" --format copilot || printf '{\"decision\":\"ask\",\"reason\":\"guard: the hook crashed before it could judge this call; confirm it\"}'",
         "matcher": "Bash|bash|Edit|edit|Write|create|apply_patch",
         "timeoutSec": 10
       }
