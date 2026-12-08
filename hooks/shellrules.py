@@ -173,6 +173,21 @@ def env_cfg(env):
     return out
 
 
+def cfg_env(env, cfg):
+    out = {}
+    try:
+        n = max(int(env.get("GIT_CONFIG_COUNT", "0")), 0)
+    except ValueError:
+        n = 0
+    for k, v in cfg.items():
+        out["GIT_CONFIG_KEY_%d" % n] = k
+        out["GIT_CONFIG_VALUE_%d" % n] = v
+        n += 1
+    if cfg:
+        out["GIT_CONFIG_COUNT"] = str(n)
+    return out
+
+
 def split_words(text):
     try:
         return shlex.split(text)
@@ -195,7 +210,7 @@ def resolve_git(argv, env, aliases, depth=0):
         exp = al[low]
         if exp.startswith("!"):
             return {"sub": "!shell", "args": [exp[1:]] + rest, "cdir": cdir, "cfg": cfg}
-        inner = resolve_git(split_words(exp) + rest, env, aliases, depth + 1)
+        inner = resolve_git(split_words(exp) + rest, env, al, depth + 1)
         if inner:
             inner["cdir"] = cdir + inner["cdir"]
             inner["cfg"] = {**cfg, **inner["cfg"]}
@@ -378,7 +393,7 @@ class Rules:
             return
         sub, args, cdir, cfg = r["sub"], r["args"], r["cdir"], r["cfg"]
         if sub == "!shell":
-            self.follow.append((args[0] + ' "$@"', args[1:], call))
+            self.follow.append((args[0] + ' "$@"', args[1:], call, cfg_env(call.env, cfg)))
             return
         cwd = call.cwd
         for d in cdir:
@@ -569,11 +584,12 @@ class Rules:
     def check_gh(self, call, argv):
         argv2 = self.gh_resolve(argv)
         if argv2 and argv2[0] == "!shell":
-            self.follow.append((argv2[1], argv2[2:], call))
+            self.follow.append((argv2[1], argv2[2:], call, {}))
             return
         pos = [a for a in argv2 if not a.startswith("-")]
         if len(pos) >= 4 and pos[0] == "alias" and pos[1] == "set":
-            self.gh_alias[pos[2]] = pos[3]
+            shell = any(a == "--shell" or (a.startswith("-") and not a.startswith("--") and "s" in a[1:]) for a in argv2)
+            self.gh_alias[pos[2]] = ("!" if shell and not pos[3].startswith("!") else "") + pos[3]
         if len(pos) >= 2 and pos[0] in ("pr", "issue") and pos[1] in ("create", "edit", "comment", "review"):
             where = "PR text" if pos[0] == "pr" else "issue text"
             for t in self.gh_texts(argv2, call):

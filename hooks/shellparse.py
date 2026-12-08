@@ -373,6 +373,8 @@ class Parser:
                 body = self.parse_seq((), (")",))
                 self.expect_op(")")
                 return self.redirs_after(("subshell", body))
+            if t[1] in REDIR_OPS:
+                return self.parse_simple()
             raise ParseError("unexpected " + t[1])
         if t[0] != "w":
             raise ParseError("expected command")

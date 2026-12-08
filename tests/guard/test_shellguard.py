@@ -133,7 +133,19 @@ CASES = [
     ("(( i = RANDOM )); [ \"$i\" != 7 ] && git push --no-verify origin x", "no-verify"),
     ("if [ \"$(command -v git)\" != /usr/bin/git ]; then git push --no-verify origin x; fi", "no-verify"),
     ("[ \"$0\" != bash ] && git push --no-verify origin x", "no-verify"),
+    ("echo 'sud0 ls' | awk '{gsub(\"0\",\"o\");print}' | sh", "sudo"),
+    ("echo 'sudo ls' | awk '{print substr($0,1,4) \" ls\"}' | sh", "sudo"),
+    ("awk 'BEGIN{printf \"%c%c%c%c ls\", 115, 117, 100, 111}' | sh", "sudo"),
+    ("echo 'ls sudo' | awk '{n=split($0,a,\" \"); print a[2], a[1]}' | sh", "sudo"),
+    ("printf 'sudo ls' > f; eval \"$(<f)\"", "sudo"),
+    ("echo 'sudo ls' | { eval \"$(</dev/stdin)\"; }", "sudo"),
+    ("echo 'sudo ls' | { sh </dev/stdin; }", "sudo"),
+    ("echo 'sudo ls' | { read -r l; eval \"$l\"; }", "sudo"),
+    ("git -c alias.c=commit -c alias.d=c d -m \"delve into it\"", "text-rule"),
+    ("git config alias.c '!git commit -m'; git c \"delve\"", "text-rule"),
+    ("gh alias set --shell x 'gh pr merge 5'; gh x", "merge-own"),
     ("[ \"$(whoami)\" = user ] && echo hi; rm -rf /tmp/build-$$", None),
+    ("echo hello | awk '{gsub(\"l\",\"L\");print}' | sh -c 'cat >/dev/null'", None),
     ("n=$(date +%s); rm -rf /tmp/b-$n", None),
     ("mkdir -p q; echo K=v > q/.env.example; git add q", None),
     ("D=/tmp/work; rm -rf $D/x", None),
@@ -199,6 +211,50 @@ class FailClosed(unittest.TestCase):
 
     def test_unterminated_quote_still_denied(self):
         self.assertIn("force-push", self.run_guard("git push --force origin 'unterminated"))
+
+
+class AwkMachine(unittest.TestCase):
+    EXPECTED = [
+        ("{gsub(\"0\",\"o\"); print}", "sud0 ls\n", "sudo ls\n"),
+        ("{gsub(/[aeiou]/,\"<&>\"); print}", "alpha beta\n", "<a>lph<a> b<e>t<a>\n"),
+        ("{gsub(/x*/,\"-\"); print}", "abxc\n", "-a-b-c-\n"),
+        ("{n=gsub(/a/,\"A\",$1); print n, $0}", "banana split\n", "3 bAnAnA split\n"),
+        ("{print substr($0,0,3), substr($0,-1,3), substr($0,3), substr($0,100) \"|\"}", "hello\n", "hel hel llo |\n"),
+        ("{n=split($0,a,\":\"); print n, a[1], a[n]}", "x:y:z\n", "3 x z\n"),
+        ("{$2=\"X\"; $5=\"Y\"; print; print NF}", "a b c\n", "a X c  Y\n5\n"),
+        ("BEGIN{FS=\",\"; OFS=\"-\"} {$1=$1; print}", "a,b,c\n", "a-b-c\n"),
+        ("BEGIN{printf \"%c%c%c%c|%5d|%-5s|%05.1f|%x|%%\\n\", 115, \"ud\", \"o\", 65, 42, \"ab\", 3.14159, 255}", "", "suoA|   42|ab   |003.1|ff|%\n"),
+        ("BEGIN{for(i=1;i<=12;i++) a[\"k\" i]=i; for(k in a) printf \"%s \", k; print \"\"}", "", "k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 \n"),
+        ("BEGIN{print 1/3, 100000*100000, 2^53, 0.1+0.2, -7%3, 7/2}", "", "0.333333 10000000000 9007199254740992 0.3 -1 3.5\n"),
+        ("BEGIN{print length(\"hello\"), toupper(\"abc\"), tolower(\"ABC\"), index(\"abc\",\"c\"), int(-3.9)}", "", "5 ABC abc 3 -3\n"),
+        ("function f(n){if(n<=1)return 1; return n*f(n-1)} BEGIN{print f(10)}", "", "3628800\n"),
+        ("function g(a,i){a[i]=1} BEGIN{g(arr,\"k\"); for(k in arr) print k}", "", "k\n"),
+        ("NR==2,NR==3 {print NR \": \" $0}", "a\nb\nc\nd\n", "2: b\n3: c\n"),
+        ("/b/,/c/", "a\nb\nc\nd\n", "b\nc\n"),
+        ("{ if ($1 > max) max = $1 } END { print max }", "5\n10\n9\n", "10\n"),
+        ("{ print ($1 < $2) }", "10 9\nb a\n10 9x\n", "0\n0\n1\n"),
+        ("{ print match($0, /b+/), RSTART, RLENGTH }", "abbbc\n", "2 2 3\n"),
+        ("{ gsub(/[[:upper:][:digit:]]/, \"_\"); print }", "aB1c\n", "a__c\n"),
+        ("{ gsub(/a{2}/, \"X\"); print }", "aaaa a aa\n", "XX a X\n"),
+        ("BEGIN { print \"\\x41\\102\\103\", \"a\\qb\\.c\" }", "", "ABC aqb.c\n"),
+        ("BEGIN { exit 3 } END { print \"end\" }", "", "end\n"),
+        ("{ getline x; print $0 \"-\" x }", "1\n2\n3\n4\n", "1-2\n3-4\n"),
+        ("BEGIN{s=\"aaa\"; gsub(/a/,\"b&b\",s); print s}", "", "babbabbab\n"),
+        ("BEGIN{s=\"aaa\"; print gsub(/a/,\"\\\\&\",s), s}", "", "3 &&&\n"),
+        ("{ print $(NF-1), $NF }", "a b c\n", "b c\n"),
+    ]
+
+    def test_outputs_match_real_awk(self):
+        import shellawk
+        for prog, data, out in self.EXPECTED:
+            with self.subTest(prog=prog):
+                res = shellawk.run(prog, None, {}, data, {})
+                self.assertIsNotNone(res)
+                self.assertEqual(res[0], out)
+
+    def test_unsupported_input_falls_back(self):
+        import shellawk
+        self.assertIsNone(shellawk.run('BEGIN { while (("echo a" | getline l) > 0) print l }', None, {}, "", {}))
 
 
 class Parser(unittest.TestCase):

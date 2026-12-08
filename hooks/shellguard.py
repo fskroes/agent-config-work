@@ -102,6 +102,7 @@ class Interp(Expander, Builtins):
         self.steps = 0
         self.depth = 0
         self.fan = 0
+        self.cur_inp = None
         self.fresh = set()
         self.rules = Rules(CtxProxy(ctx, self), home)
         self.files = {}
@@ -189,6 +190,13 @@ class Interp(Expander, Builtins):
         m = FD_PATH.match(p)
         if m and st.ifds.get(int(m.group(1))) is not None:
             return list(st.ifds[int(m.group(1))])
+        if p in ("/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"):
+            held = st.ifds.get(0)
+            if held is not None:
+                return list(held)
+            if self.cur_inp is not None:
+                return [self.cur_inp.text[self.cur_inp.pos:]]
+            return None
         if p in self.files:
             return list(self.files[p])
         if p in self.sinks or p in self.dirs:
@@ -284,7 +292,18 @@ class Interp(Expander, Builtins):
             self.sinks[path] = (p[1], st.fork())
         return path
 
+    def read_sub(self, node, st):
+        r = node[3][0]
+        outs = []
+        for t in self.word_str(r[3], st) if r[3] else []:
+            alts = None if OPAQUE in t else self.read_alts(t, st)
+            outs.extend(alts if alts is not None else [OPAQUE])
+        return dedupe(outs)[:MAX_ALTS] or [OPAQUE]
+
     def run_capture(self, nodes, st):
+        if len(nodes) == 1 and nodes[0][0] == "s" and not nodes[0][1] and not nodes[0][2] and len(nodes[0][3]) == 1 \
+                and nodes[0][3][0][2] == "<" and nodes[0][3][0][1] in (None, 0):
+            return self.read_sub(nodes[0], st)
         f = st.fork()
         self.depth += 1
         try:
@@ -293,7 +312,7 @@ class Interp(Expander, Builtins):
                 return [OPAQUE]
             f.traps = {}
             try:
-                outs = self.run_nodes(nodes, f, None)
+                outs = self.run_nodes(nodes, f, self.cur_inp)
             except (ExitShell, ReturnFn, LoopCtl) as e:
                 outs = getattr(e, "out", [""])
             self.sub_exit(f)
@@ -405,16 +424,27 @@ class Interp(Expander, Builtins):
 
     def run_node(self, node, st, inp):
         self.tick()
-        return getattr(self, "n_" + node[0])(node, st, inp)
+        prev, self.cur_inp = self.cur_inp, inp
+        try:
+            return getattr(self, "n_" + node[0])(node, st, inp)
+        finally:
+            self.cur_inp = prev
 
     def alts_run(self, st, fns):
         forks, outs, errs = [], [], []
         self.fan += 1
+        inp = self.cur_inp
+        start = inp.pos if inp is not None else 0
+        ends = []
         try:
             for fn in fns:
                 f = st.fork()
+                if inp is not None:
+                    inp.pos = start
                 try:
                     o = fn(f)
+                    if inp is not None:
+                        ends.append(inp.pos)
                     outs.extend(o)
                     forks.append(f)
                 except ExitShell as e:
@@ -426,6 +456,8 @@ class Interp(Expander, Builtins):
                     errs.append(e)
         finally:
             self.fan -= 1
+        if inp is not None:
+            inp.pos = min(ends) if ends else start
         if len(errs) == len(fns):
             err = errs[0]
             err.out = dedupe(outs) or [""]
@@ -1130,13 +1162,13 @@ class Interp(Expander, Builtins):
     def drain_follow(self, st, env):
         while self.rules.follow:
             items, self.rules.follow = self.rules.follow, []
-            for text, args, call in items:
+            for text, args, call, extra in items:
                 c = self.child_state(st, None)
-                c.v = {k: (v,) for k, v in call.env.items()}
+                c.v = {k: (v,) for k, v in {**call.env, **extra}.items()}
                 c.exp = set(c.v)
                 c.pos = list(args)
                 c.cwd = call.cwd
-                self.run_script(text, c, None)
+                self.run_script(text, c, Inp(call.stdin) if call.stdin else None)
 
     def stub_out(self, name, rest, st, env):
         if name in ("cp", "mv") or name == "rsync":
