@@ -107,6 +107,7 @@ class Interp(Expander, Builtins):
         self.files = {}
         self.dirs = set()
         self.sinks = {}
+        self.fdstream = {}
         self.tails = []
         self.incomplete = False
         self.fs_dirty = False
@@ -495,10 +496,12 @@ class Interp(Expander, Builtins):
 
     def n_func(self, node, st, inp):
         st.funcs[node[1]] = node[2]
+        st.fsrc[node[1]] = node[3]
         st.status = True
         return [""]
 
     def n_arith(self, node, st, inp):
+        self.xtrace(st)
         texts = self.word_str(node[1], st)
         vals = []
         for t in texts:
@@ -513,6 +516,7 @@ class Interp(Expander, Builtins):
         return [""]
 
     def n_dbr(self, node, st, inp):
+        self.xtrace(st)
         st.status = self.test_words(node[1], st, True)
         return [""]
 
@@ -684,6 +688,7 @@ class Interp(Expander, Builtins):
             return self.run_ins(st, [Inp(t) for t in st.ifds[0]], lambda i: self.n_s(node, st, i))
         if st.traps:
             self.fire_trap(st, "DEBUG", node[4])
+        self.xtrace(st)
         if not words:
             return self.with_redirs(redirs, st, inp, lambda i: self.assign_only(assigns, st), None) if redirs else self.assign_only(assigns, st)
         if redirs and len(words) == 1 and len(words[0]) == 1 and words[0][0][0] == "t" and words[0][0][1] == "exec":
@@ -896,7 +901,7 @@ class Interp(Expander, Builtins):
             self.inert(name, rest, st)
             st.status = True if name in ("true", ":") else None
             return [""]
-        res = self.emulate(name, rest, text, st)
+        res = self.emulate(name, rest, text, st, penv)
         if res is not None:
             if inp is not None and name in ("cat", "tr", "cut", "head", "tail", "sort", "uniq", "grep", "sed", "awk", "rev", "wc"):
                 inp.pos = len(inp.text)
@@ -904,13 +909,13 @@ class Interp(Expander, Builtins):
         self.fs_dirty = self.fs_dirty or may_create_dirs(name, rest)
         return [OPAQUE]
 
-    def emulate(self, name, args, stdin, st):
+    def emulate(self, name, args, stdin, st, penv=None):
         joined = "".join(args)
         if OPAQUE in joined or (stdin and OPAQUE in stdin):
             if name not in PASSTHRU:
                 return OPAQUE
         if name == "awk" or name in ("gawk", "mawk", "nawk"):
-            self.awk_exec(args, st, stdin)
+            self.awk_exec(args, st, stdin, penv)
         try:
             self.tick(2)
             r = util(name, args, stdin, self, st)
@@ -993,9 +998,13 @@ class Interp(Expander, Builtins):
                     saved[k] = st.v.get(k)
                     st.v[k] = (v,) if v is not None else ("",)
         try:
-            return self.run_node(st.funcs[name], st, inp)
-        except ReturnFn as e:
-            return getattr(e, "out", [""])
+            try:
+                outs = self.run_node(st.funcs[name], st, inp)
+            except ReturnFn as e:
+                outs = getattr(e, "out", [""])
+            if st.traps:
+                self.fire_trap(st, "RETURN")
+            return outs
         finally:
             st.fstack.pop()
             if st.fstack:
@@ -1024,7 +1033,7 @@ class Interp(Expander, Builtins):
         if base in BUILTINS or base in WRAPPERS or base in SHELLS or base in STUBS or base in INERT_OUT:
             return self.exec_named(base, rest, revs, penv, st, inp, depth + 1)
         text = inp.text[inp.pos:] if inp is not None else None
-        res = self.emulate(base, rest, text, st)
+        res = self.emulate(base, rest, text, st, penv)
         if res is not None:
             return [res]
         self.fs_dirty = self.fs_dirty or may_create_dirs(base, rest)

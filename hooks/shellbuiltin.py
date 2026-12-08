@@ -6,6 +6,9 @@ import shellawk
 import lazyre
 from shellcall import Call, cat
 from shellexpand import OPAQUE, ExitShell, Inp, LoopCtl, ReturnFn
+from shellparse import ParseError
+
+ENV_S_VAR = lazyre.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 BUILTINS = {
     ":": "b_true", "true": "b_true", "false": "b_false", "cd": "b_cd", "export": "b_export", "local": "b_declare",
@@ -205,6 +208,10 @@ class Builtins:
                 continue
             else:
                 names.append(a)
+        if flags & {"f", "F"}:
+            return self.declare_funcs(flags, names, st)
+        if "p" in flags and not any("=" in a for a in names):
+            return self.declare_print(names, st)
         local = bool(st.frames) and "g" not in flags
         for a in names:
             name, eq, val = a.partition("=")
@@ -216,7 +223,9 @@ class Builtins:
                 st.frames[-1][name] = st.v.get(name)
             if "A" in flags:
                 st.assoc.add(name)
-            if eq:
+            if eq and not plus and flags & {"a", "A"} and val.startswith("(") and val.endswith(")"):
+                self.declare_compound(name, val[1:-1], st)
+            elif eq:
                 if plus:
                     old = st.get(name) or ("",)
                     st.setv(name, [o + val for o in old])
@@ -231,6 +240,59 @@ class Builtins:
         st.status = True
         return [""]
 
+    def declare_compound(self, name, inner, st):
+        try:
+            items = shlex.split(inner)
+        except ValueError:
+            items = inner.split()
+        arr, idx = {}, 0
+        for it in items:
+            m = re.fullmatch(r"\[([^\]]*)\]=(.*)", it, re.S)
+            if m:
+                key = m.group(1)
+                arr[key] = m.group(2)
+                idx = int(key) + 1 if key.isdigit() else idx
+            else:
+                arr[str(idx)] = it
+                idx += 1
+        st.v.pop(name, None)
+        st.arr[name] = arr
+
+    def declare_funcs(self, flags, names, st):
+        outs = []
+        for n in names or sorted(st.fsrc):
+            src = st.fsrc.get(n)
+            if src is None:
+                continue
+            if "F" in flags and "f" not in flags:
+                outs.append("declare -f %s\n" % n)
+                continue
+            body = src[1:-1].strip("\n ") if src.startswith("{") and src.endswith("}") else src
+            outs.append("%s () \n{ \n    %s\n}\n" % (n, body))
+        st.status = bool(outs) or not names
+        return ["".join(outs)]
+
+    def declare_print(self, names, st):
+        def dq(v):
+            return '"' + re.sub(r'([\\"$`])', r"\\\1", v) + '"'
+        outs = [""]
+        ok = True
+        for n in names or sorted(set(st.v) | set(st.arr)):
+            if n in st.arr:
+                a = st.arr[n]
+                keys = sorted(a, key=lambda k: (0, int(k)) if k.isdigit() else (1, k))
+                body = " ".join("[%s]=%s" % (k, dq(a[k])) for k in keys)
+                alts = ["declare -a %s='(%s)'\n" % (n, body.replace("'", "'\\''"))]
+            elif n in st.v:
+                flag = "-x" if n in st.exp else "--"
+                alts = ["declare %s %s=%s\n" % (flag, n, dq(v)) for v in st.v[n]]
+            else:
+                ok = False
+                continue
+            outs = cat(outs, alts)
+        st.status = ok
+        return outs
+
     def b_readonly(self, rest, revs, penv, st, inp, depth):
         return self.b_declare(["-r"] + [a for a in rest if a != "-r"], revs, penv, st, inp, depth)
 
@@ -241,6 +303,7 @@ class Builtins:
                 continue
             if funcs:
                 st.funcs.pop(a, None)
+                st.fsrc.pop(a, None)
                 continue
             if a in st.ro:
                 continue
@@ -266,10 +329,12 @@ class Builtins:
                 for c in a[1:]:
                     if c == "f":
                         (st.opts.add if on else st.opts.discard)("noglob")
+                    elif c == "x":
+                        (st.opts.add if on else st.opts.discard)("xtrace")
                     elif c == "o" and i + 1 < len(rest):
                         i += 1
-                        if rest[i] == "noglob":
-                            (st.opts.add if on else st.opts.discard)("noglob")
+                        if rest[i] in ("noglob", "xtrace"):
+                            (st.opts.add if on else st.opts.discard)(rest[i])
                 i += 1
                 continue
             st.pos = list(rest[i:])
@@ -309,7 +374,7 @@ class Builtins:
         return [""]
 
     def b_read(self, rest, revs, penv, st, inp, depth):
-        names, delim, arr, raw = [], "\n", None, False
+        names, delim, arr, raw, ufd = [], "\n", None, False, None
         i = 0
         while i < len(rest):
             a = rest[i]
@@ -330,6 +395,8 @@ class Builtins:
                             delim = val[:1] or "\0"
                         elif c == "a":
                             arr = val
+                        elif c == "u":
+                            ufd = val
                         break
                     if c == "r":
                         raw = True
@@ -339,6 +406,14 @@ class Builtins:
             i += 1
         if not names and arr is None:
             names = ["REPLY"]
+        if ufd is not None:
+            texts = st.ifds.get(int(ufd)) if ufd.isdigit() else None
+            inp = None
+            if texts:
+                held = self.fdstream.get(id(texts))
+                if held is None:
+                    held = self.fdstream[id(texts)] = (texts, Inp(texts[0]))
+                inp = held[1]
         if inp is None:
             for n in names:
                 st.setv(n, (OPAQUE,))
@@ -434,11 +509,14 @@ class Builtins:
     def b_source(self, rest, revs, penv, st, inp, depth):
         st.retok += 1
         try:
-            return self.source_file(rest, revs, penv, st, inp, depth)
+            outs = self.source_file(rest, revs, penv, st, inp, depth)
         except ReturnFn as e:
-            return getattr(e, "out", [""])
+            outs = getattr(e, "out", [""])
         finally:
             st.retok -= 1
+        if st.traps:
+            self.fire_trap(st, "RETURN")
+        return outs
 
     def source_file(self, rest, revs, penv, st, inp, depth):
         if not rest:
@@ -567,6 +645,21 @@ class Builtins:
         st.status = True
         return [""]
 
+    def xtrace(self, st):
+        if "xtrace" not in st.opts or "PS4" in self.firing:
+            return
+        saved = st.status
+        self.firing.add("PS4")
+        try:
+            for text in st.get("PS4") or ("+ ",):
+                if "$" in text or "`" in text:
+                    self.dq_text(text, st)
+        except ParseError:
+            self.incomplete = True
+        finally:
+            self.firing.discard("PS4")
+            st.status = saved
+
     def fire_trap(self, st, sig, cmd=None):
         text = st.traps.get(sig)
         if not text or sig in self.firing:
@@ -684,10 +777,12 @@ class Builtins:
             elif x.startswith("--chdir="):
                 cwd = x[8:]
             elif x in ("-S", "--split-string") and i + 1 < len(a):
+                env = self.make_env(st, pe)
+                text = ENV_S_VAR.sub(lambda m: env.get(m.group(1), ""), a[i + 1])
                 try:
-                    a[i + 1:i + 2] = shlex.split(a[i + 1])
+                    a[i + 1:i + 2] = shlex.split(text)
                 except ValueError:
-                    a[i + 1:i + 2] = a[i + 1].split()
+                    a[i + 1:i + 2] = text.split()
             elif x.startswith("--split-string=") or (x.startswith("-S") and len(x) > 2):
                 text = x.split("=", 1)[1] if x.startswith("--") else x[2:]
                 try:
@@ -921,12 +1016,12 @@ class Builtins:
             return [OPAQUE] if any(a in ("-print", "-print0") for a in rest) or not ran else outs
         return outs
 
-    def awk_exec(self, args, st, stdin=None):
+    def awk_exec(self, args, st, stdin=None, penv=None):
         sep, script, files, assigns = shellawk.parse_args(args, lambda f: (self.read_alts(f, st) or [None])[0] or "")
         if script is None or OPAQUE in script:
             return
         data = "".join((self.read_alts(f, st) or [""])[0] or "" for f in files) if files else (stdin or "")
-        mini = shellawk.run(script, sep, assigns, data)
+        mini = shellawk.run(script, sep, assigns, data, self.make_env(st, penv))
         if mini is not None:
             for cmd, text in mini[1]:
                 self.awk_sh(cmd, Inp(text), st)
@@ -977,6 +1072,7 @@ class Builtins:
                 continue
             if a[:1] in "-+" and len(a) > 1:
                 if a[0] == "-":
+                    rc["x"] = rc.get("x") or "x" in a[1:]
                     cflag = cflag or "c" in a[1:]
                     sflag = sflag or "s" in a[1:]
                     interactive = interactive or "i" in a[1:]
@@ -1061,6 +1157,8 @@ class Builtins:
         c = self.child_state(st, penv)
         c.pos = list(args)
         c.arg0 = arg0
+        if (rc or {}).get("x") or "xtrace" in (c.v.get("SHELLOPTS") or ("",))[0].split(":"):
+            c.opts.add("xtrace")
         outs = [""]
         pre = self.rc_paths(name, c.v, interactive, login, rc or {"file": None, "norc": False, "noprofile": False})
         try:

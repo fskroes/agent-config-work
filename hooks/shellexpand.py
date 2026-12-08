@@ -65,6 +65,7 @@ class St:
         self.fstack = []
         self.hashed = {}
         self.funcs = {}
+        self.fsrc = {}
         self.aliases = {}
         self.cwd = cwd
         self.oldpwd = cwd
@@ -91,6 +92,7 @@ class St:
         n.fstack = list(self.fstack)
         n.hashed = dict(self.hashed)
         n.funcs = dict(self.funcs)
+        n.fsrc = dict(self.fsrc)
         n.aliases = dict(self.aliases)
         n.cwd, n.oldpwd = self.cwd, self.oldpwd
         n.pos = list(self.pos)
@@ -128,6 +130,7 @@ class St:
             self.ro |= f.ro
             self.hashed.update(f.hashed)
             self.funcs.update(f.funcs)
+            self.fsrc.update(f.fsrc)
             self.aliases.update(f.aliases)
             self.files.update(f.files)
             self.dirs |= f.dirs

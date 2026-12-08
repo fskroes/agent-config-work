@@ -54,8 +54,9 @@ def tokenize(prog):
 
 
 class Prog:
-    def __init__(self, prog, sep, assigns, data):
+    def __init__(self, prog, sep, assigns, data, environ=None):
         self.toks = tokenize(prog)
+        self.environ = environ
         self.i = 0
         self.vars = dict(assigns)
         self.sep = sep
@@ -105,9 +106,11 @@ class Prog:
             raise Unsupported
         if self.peek()[1] == "[" and text == "ENVIRON":
             self.take("[")
-            self.expr()
+            key = self.expr()
             self.take("]")
-            return OPAQUE
+            if self.environ is None or OPAQUE in key:
+                return OPAQUE
+            return self.environ.get(key, "")
         if self.peek()[1] == "(":
             return self.call(text)
         if text == "NF":
@@ -309,10 +312,10 @@ def parse_args(args, read_file):
     return sep, prog, files, assigns
 
 
-def run(prog, sep, assigns, data):
+def run(prog, sep, assigns, data, environ=None):
     if prog is None or OPAQUE in prog or len(prog) > 20000:
         return None
     try:
-        return Prog(prog, sep, assigns, data).run()
+        return Prog(prog, sep, assigns, data, environ).run()
     except (Unsupported, IndexError, ValueError, RecursionError):
         return None

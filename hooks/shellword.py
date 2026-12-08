@@ -472,6 +472,8 @@ class Expander:
             return (st.arg0,)
         if name == "BASH_COMMAND" and name in st.v:
             return st.v[name]
+        if name == "-":
+            return ("hB", "hBx", "himBH")
         if name in CONSTS:
             return (CONSTS[name],)
         if name == "#":
@@ -562,7 +564,11 @@ class Expander:
 
     def var_chunks(self, p, st):
         name, pre, op, quoted, sub = p[1], p[2], p[3], p[4], p[5]
-        vals = self.lookup(name, "!" if pre == "!" else None, sub, st)
+        if pre in ("!*", "!@"):
+            names = sorted(k for k in set(st.v) | set(st.arr) if k.startswith(name))
+            vals = [(pre[1], names, True)]
+        else:
+            vals = self.lookup(name, "!" if pre == "!" else None, sub, st)
         if pre == "#":
             res = []
             for kind, data, isset in vals:

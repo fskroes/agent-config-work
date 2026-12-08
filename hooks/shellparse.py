@@ -119,6 +119,9 @@ class Parser:
         self.pending = []
         self.tok = None
         self.ticks = 0
+        self.lstart = 0
+        self.tspan = (0, 0)
+        self.last_end = 0
 
     def tick(self):
         self.ticks += 1
@@ -168,6 +171,7 @@ class Parser:
         self.tick()
         self.blanks()
         s, n = self.s, self.n
+        self.lstart = self.i
         if self.i >= n:
             return ("eof",)
         c = s[self.i]
@@ -211,12 +215,21 @@ class Parser:
     def peek(self):
         if self.tok is None:
             self.tok = self.lex()
+            self.tspan = (self.lstart, self.i)
         return self.tok
 
     def take(self):
         t = self.peek()
         self.tok = None
+        self.last_end = self.tspan[1]
         return t
+
+    def func_body(self, name):
+        self.skip_seps(True)
+        self.peek()
+        start = self.tspan[0]
+        body = self.parse_command()
+        return ("func", name, body, self.s[start:self.last_end])
 
     def plain(self, tok):
         if tok[0] != "w":
@@ -398,8 +411,7 @@ class Parser:
             if t2[0] == "o" and t2[1] == "(":
                 self.take()
                 self.expect_op(")")
-            self.skip_seps(True)
-            return ("func", name, self.parse_command())
+            return self.func_body(name)
         return self.parse_simple()
 
     def expect_op(self, op):
@@ -589,8 +601,7 @@ class Parser:
                     t3 = self.peek()
                     if t3[0] == "o" and t3[1] == ")":
                         self.take()
-                        self.skip_seps(True)
-                        return ("func", first_plain, self.parse_command())
+                        return self.func_body(first_plain)
                     raise ParseError("function def")
         if not words and not assigns and not redirs:
             raise ParseError("empty command")
@@ -867,6 +878,9 @@ class Parser:
             name, i = s[i], i + 1
         else:
             raise ParseError("bad substitution")
+        if pre == "!" and i + 1 < n and s[i] in "*@" and s[i + 1] == "}":
+            self.i = i + 2
+            return ("v", name, "!" + s[i], None, quoted, None, None)
         sub = None
         if i < n and s[i] == "[":
             j = s.find("]", i)
