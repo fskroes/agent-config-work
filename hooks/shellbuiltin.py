@@ -23,6 +23,8 @@ WRAPPERS = {
     "chroot": "w_plain", "busybox": "w_plain", "unbuffer": "w_plain", "gtimeout": "w_timeout", "gnice": "w_nice",
 }
 SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh", "mksh", "rbash"))
+FD_PATH = lazyre.compile(r"/(?:dev|proc/self)/fd/\d+/?$")
+STDIN_PATHS = frozenset(("/dev/stdin", "/dev/fd/0", "/proc/self/fd/0", "/proc/self/fd/0/"))
 SUDO_ARG = frozenset(("-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "-c", "-a"))
 STR = lazyre.compile(r'"((?:[^"\\\n]|\\.)*)"')
 MARK = lazyre.compile("\x01(\\d+)\x01")
@@ -146,6 +148,9 @@ class Builtins:
             return [""]
         p = self.norm(target, st)
         known = p in self.dirs or p == "/" or (p not in self.files and __import__("os").path.isdir(p))
+        if not known and not target.startswith("/") and not st.get("CDPATH") and not self.fs_dirty:
+            st.status = False
+            return [""]
         st.oldpwd = st.cwd
         st.cwd = p
         st.v["PWD"] = (p,)
@@ -170,6 +175,7 @@ class Builtins:
             name, eq, val = a.partition("=")
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?", name):
                 continue
+            val = self.tilde_val(val, st)
             plus = name.endswith("+")
             name = name.rstrip("+")
             if eq:
@@ -204,6 +210,7 @@ class Builtins:
             name = name.rstrip("+")
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
                 continue
+            val = self.tilde_val(val, st)
             if local and name not in st.frames[-1]:
                 st.frames[-1][name] = st.v.get(name)
             if "A" in flags:
@@ -422,11 +429,13 @@ class Builtins:
             return [""]
         path = rest[0]
         args = rest[1:] if len(rest) > 1 else None
-        if path == "/dev/stdin" and inp is not None:
+        if path in STDIN_PATHS and inp is not None:
             return self.run_script(inp.rest(), st, None, args)
         if OPAQUE in path:
             return self.run_script(OPAQUE, st, inp, args)
         alts = self.files.get(self.norm(path, st))
+        if alts is None and FD_PATH.match(self.norm(path, st)):
+            alts = self.read_alts(path, st)
         if alts is None:
             st.status = None
             return [""]
@@ -879,13 +888,18 @@ class Builtins:
             pass
 
     def shell_cmd(self, name, rest, penv, st, inp, depth):
-        i, cflag, interactive, login, noexec = 0, False, False, False, False
+        i, cflag, sflag, interactive, login, noexec = 0, False, False, False, False, False
+        rc = {"file": None, "norc": False, "noprofile": False}
         while i < len(rest):
             a = rest[i]
-            if a == "--":
+            if a in ("--", "-"):
                 i += 1
                 break
-            if a in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+            if a in ("--rcfile", "--init-file"):
+                rc["file"] = rest[i + 1] if i + 1 < len(rest) else None
+                i += 2
+                continue
+            if a in ("-o", "+o", "-O", "+O"):
                 i += 2
                 continue
             if a == "-n":
@@ -894,13 +908,18 @@ class Builtins:
                 continue
             if a.startswith("--"):
                 login = login or a == "--login"
+                rc["norc"] = rc["norc"] or a in ("--norc", "--no-rcs")
+                rc["noprofile"] = rc["noprofile"] or a in ("--noprofile", "--no-rcs")
                 i += 1
                 continue
             if a[:1] in "-+" and len(a) > 1:
                 if a[0] == "-":
                     cflag = cflag or "c" in a[1:]
+                    sflag = sflag or "s" in a[1:]
                     interactive = interactive or "i" in a[1:]
                     login = login or "l" in a[1:]
+                    if name in ("zsh", "csh", "tcsh") and "f" in a[1:] or name == "fish" and "N" in a[1:]:
+                        rc["norc"] = rc["noprofile"] = True
                 i += 1
                 continue
             break
@@ -915,9 +934,12 @@ class Builtins:
                 arg0 = rest[i + 1] if i + 1 < len(rest) else "bash"
             else:
                 text = ""
-        elif i < len(rest) and rest[i] != "-":
+        elif i < len(rest) and not sflag and rest[i] not in STDIN_PATHS:
             alts = self.files.get(self.norm(rest[i], st))
+            if alts is None and FD_PATH.match(self.norm(rest[i], st)):
+                alts = self.read_alts(rest[i], st)
             if alts is None:
+                self.run_child("", st, penv, inp, rest[i + 1:], interactive, login, rest[i], name, rc)
                 st.status = None
                 return [""]
             args = rest[i + 1:]
@@ -925,27 +947,59 @@ class Builtins:
             if len(alts) == 1:
                 text = alts[0]
             else:
-                return self.alts_run(st, [(lambda f, t=t: self.run_child(t, f, penv, inp, args, interactive, login, arg0)) for t in alts])
+                return self.alts_run(st, [(lambda f, t=t: self.run_child(t, f, penv, inp, args, interactive, login, arg0, name, rc)) for t in alts])
         else:
+            if not sflag and i < len(rest):
+                arg0 = rest[i]
+                i += 1
+            args = rest[i:]
             text = inp.rest() if inp is not None else ""
             if inp is None:
                 st.status = None
                 return [""]
-        return self.run_child(text, st, penv, inp, args, interactive, login, arg0)
+        return self.run_child(text, st, penv, inp, args, interactive, login, arg0, name, rc)
 
-    def run_child(self, text, st, penv, inp, args, interactive, login, arg0="bash"):
+    def rc_paths(self, name, env, interactive, login, rc):
+        home = env["HOME"][0] if env.get("HOME") and env["HOME"][0] else self.home
+        pre = []
+        if name == "zsh":
+            zd = env["ZDOTDIR"][0] if env.get("ZDOTDIR") and env["ZDOTDIR"][0] else home
+            if not rc["norc"]:
+                pre.append(zd + "/.zshenv")
+                if login:
+                    pre.append(zd + "/.zprofile")
+                if interactive:
+                    pre.append(zd + "/.zshrc")
+                if login:
+                    pre.append(zd + "/.zlogin")
+        elif name in ("csh", "tcsh"):
+            if not rc["norc"]:
+                pre.extend((home + "/.tcshrc", home + "/.cshrc"))
+                if login:
+                    pre.append(home + "/.login")
+        elif name == "fish":
+            if not rc["norc"]:
+                pre.append(home + "/.config/fish/config.fish")
+        elif name in ("bash", "rbash"):
+            if not interactive and env.get("BASH_ENV") and env["BASH_ENV"][0]:
+                pre.append(env["BASH_ENV"][0])
+            if login and not rc["noprofile"]:
+                pre.extend(home + "/" + n for n in (".bash_profile", ".bash_login", ".profile"))
+            if interactive and not rc["norc"]:
+                pre.append(rc["file"] or home + "/.bashrc")
+        else:
+            if login:
+                pre.append(home + "/.profile")
+            if interactive and env.get("ENV") and env["ENV"][0]:
+                pre.append(env["ENV"][0])
+        return pre
+
+    def run_child(self, text, st, penv, inp, args, interactive, login, arg0="bash", name="bash", rc=None):
         c = self.child_state(st, penv)
         c.pos = list(args)
         c.arg0 = arg0
         outs = [""]
-        env = c.v
-        pre = []
-        if "BASH_ENV" in env and env["BASH_ENV"][0] and not interactive:
-            pre.append(env["BASH_ENV"][0])
-        if interactive:
-            pre.append(self.home + "/.bashrc")
-        if login:
-            pre.extend((self.home + "/.bash_profile", self.home + "/.profile"))
+        pre = self.rc_paths(name, c.v, interactive, login, rc or {"file": None, "norc": False, "noprofile": False})
         try:
             for path in pre:
                 alts = self.files.get(self.norm(path, c))

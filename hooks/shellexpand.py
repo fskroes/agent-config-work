@@ -74,6 +74,7 @@ class St:
         self.traps = {}
         self.frames = []
         self.fds = {}
+        self.ifds = {}
 
     def fork(self):
         n = St.__new__(St)
@@ -94,6 +95,7 @@ class St:
         n.traps = dict(self.traps)
         n.frames = list(self.frames)
         n.fds = dict(self.fds)
+        n.ifds = dict(self.ifds)
         return n
 
     def merge(self, forks):
@@ -122,6 +124,9 @@ class St:
             self.procs.update(f.procs)
             self.traps.update(f.traps)
             self.opts |= f.opts
+            for k, v in f.ifds.items():
+                cur = self.ifds.get(k)
+                self.ifds[k] = v if cur is None else cur + [t for t in v if t not in cur]
         statuses = {s.status for s in [self] + forks}
         self.status = statuses.pop() if len(statuses) == 1 else None
 

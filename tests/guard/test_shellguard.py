@@ -65,6 +65,24 @@ CASES = [
     ("mkdir -p q; echo K=v > q/.env; git add q", "secret-stage"),
     ("mkdir -p q; cd q; echo K=v > .secret; git add .", "secret-stage"),
     ("mkdir -p q; echo K=v > q/.env; git -C q add -A", "secret-stage"),
+    ("echo K=v > .env; cd nodir; git add -A", "secret-stage"),
+    ("cd /; S=~/../repo; cd $S; git add -A", "secret-stage"),
+    ("cd /; export S=~/../repo; cd $S; git add -A", "secret-stage"),
+    ("bash -s .env <<'EOF'\ngit add $1\nEOF", "secret-stage"),
+    ("cat <<'EOF' | bash /dev/stdin\ngit add .env\nEOF", "secret-stage"),
+    ("bash -s -- '' <<'EOF'\nrm -rf \"$1\"/usr\nEOF", "empty-var-path"),
+    ("exec 3<<'EOF'\ngit add .env\nEOF\nbash <&3", "secret-stage"),
+    ("exec {fd}<<'EOF'\ngit commit -n -m x\nEOF\nbash <&$fd", "no-verify"),
+    ("T=''; sh -s <<EOF\nrm -rf \"$T\"/tmp/x\nEOF", "empty-var-path"),
+    ("printf 'git add .env\\n' > .bash_profile; HOME=$PWD bash -lc :", "secret-stage"),
+    ("printf 'git commit -n -m x\\n' > .bashrc; HOME=$PWD bash -i </dev/null", "no-verify"),
+    ("printf 'git add .env\\n' > .zshrc; HOME=$PWD zsh -ic :", "secret-stage"),
+    ("printf 'git add .env\\n' > foo; ENV=$PWD/foo sh -ic :", "secret-stage"),
+    ("printf 'git add .env\\n' > foo; bash --rcfile foo -i </dev/null", "secret-stage"),
+    ("declare -A m=([k]='git add .env'); eval \"${m[k]}\"", "secret-stage"),
+    ("a=(x [5]='git commit -n -m x' z); eval \"${a[5]}\"", "no-verify"),
+    ("x='git commit -n'; \"${x%% *}\" ${x#* }", "no-verify"),
+    ("printf 'git commit -n -m x\\n' > rc; BASH_ENV=rc bash nosuchscript 2>/dev/null", "no-verify"),
     ("mkdir -p q; echo K=v > q/.env.example; git add q", None),
     ("D=/tmp/work; rm -rf $D/x", None),
     ("cp agent-config.sh /tmp/", None),
@@ -122,6 +140,10 @@ class FailClosed(unittest.TestCase):
     def test_deep_nesting_still_denied(self):
         cmd = "git commit -n -m x" + " $(echo" * 300 + ")" * 300
         self.assertIn("no-verify", self.run_guard(cmd))
+
+    def test_fifo_reader_asks(self):
+        out = self.run_guard("mkfifo p; sh < p & echo 'git commit --no-verify -m x' > p; wait")
+        self.assertIn("fail-closed", out)
 
     def test_unterminated_quote_still_denied(self):
         self.assertIn("force-push", self.run_guard("git push --force origin 'unterminated"))

@@ -129,6 +129,7 @@ def shquote(s):
 
 EV_PATH = lazyre.compile(r"[^\s'\"`;|&)<>]*")
 EMPTY_LEAD = frozenset(" \t\n=:;|&()<>'\"`${[")
+TILDE_VAL = lazyre.compile(r"(?:(?<=:)|^)~([+-](?![A-Za-z0-9_.])|[A-Za-z0-9_.-]*)(?=/|:|$)")
 
 
 class Expander:
@@ -144,6 +145,12 @@ class Expander:
 
     def dq_text(self, text, st):
         return self.word_str(self.parse_dq(text), st)[0]
+
+    def sub_key(self, sub, st):
+        key = self.dq_text(sub, st)
+        if len(key) >= 2 and key[0] == key[-1] and key[0] in "\"'":
+            key = key[1:-1]
+        return key
 
     def brace_parts(self, parts):
         if not any(p[0] == "t" and not p[2] and "{" in p[1] for p in parts):
@@ -194,8 +201,9 @@ class Expander:
         last = ""
         for i in range(len(chunks) - 1):
             text, mode, cev = chunks[i]
-            if cev and text == "" and chunks[i + 1][0].startswith("/") and (not last or last in EMPTY_LEAD):
-                rest = "".join(" " if m == "s" else t for t, m, _ in chunks[i + 1:])
+            nxt = chunks[i + 1][0].lstrip("'\"")
+            if cev and text == "" and nxt.startswith("/") and (not last or last in EMPTY_LEAD):
+                rest = nxt + "".join(" " if m == "s" else t for t, m, _ in chunks[i + 2:])
                 key = EV_PATH.match(rest).group().rstrip("/")
                 if key and OPAQUE not in key and len(self.rules.evpaths) < 256:
                     self.rules.evpaths.update((key, posixpath.normpath(key)))
@@ -224,6 +232,11 @@ class Expander:
         if k == "p":
             return [[(self.procsub(p, st), "q", False)]]
         return [[("", "q", False)]]
+
+    def tilde_val(self, text, st):
+        if "~" not in text:
+            return text
+        return TILDE_VAL.sub(lambda m: self.tilde(m.group(1), st), text)
 
     def tilde(self, user, st):
         if user == "":
@@ -488,7 +501,7 @@ class Expander:
             if sub in ("@", "*"):
                 return [(sub, self.array_items(name, st), True)]
             if name in st.assoc:
-                key = self.dq_text(sub, st)
+                key = self.sub_key(sub, st)
             else:
                 text = self.dq_text(sub, st) if "$" in sub or "`" in sub else sub
                 if OPAQUE in text:

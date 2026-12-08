@@ -18,6 +18,30 @@ STUBS = frozenset(("git", "gh", "rm", "rsync", "cp", "mv", "ssh", "scp", "kubect
                    "npx", "pnpx", "bunx", "doas"))
 CANDIDATES = ("git", "gh", "rm", "kubectl", "wrangler", "fly", "vercel", "security", "ssh")
 PASSTHRU = frozenset(("echo", "printf", "cat", "basename", "dirname", "head", "tail", "pwd", "tee"))
+NO_CREATE = frozenset(("rm", "ssh", "kubectl", "security", "wrangler", "fly", "flyctl", "vercel", "systemctl", "launchctl", "pm2",
+                       "sudo", "doas", "ls", "pwd", "stat", "file", "du", "df", "diff", "cmp", "ps", "realpath", "readlink"))
+GIT_NO_CREATE = frozenset(("status", "log", "diff", "show", "add", "commit", "push", "branch", "rev-parse", "ls-files", "remote",
+                           "config", "tag", "fetch", "blame", "describe", "grep", "check-ignore", "ls-remote", "cat-file",
+                           "rev-list", "symbolic-ref", "for-each-ref"))
+
+
+FD_PATH = re.compile(r"/(?:dev|proc/self)/fd/(\d+)/?$")
+
+
+def may_create_dirs(name, args):
+    if name == "git":
+        skip = False
+        for a in args:
+            if skip:
+                skip = False
+            elif a in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+                skip = True
+            elif not a.startswith("-"):
+                return a not in GIT_NO_CREATE
+        return False
+    if name == "gh":
+        return any(a in ("clone", "checkout", "download", "fork") for a in args)
+    return name not in NO_CREATE
 
 
 class CtxProxy:
@@ -85,6 +109,7 @@ class Interp(Expander, Builtins):
         self.sinks = {}
         self.tails = []
         self.incomplete = False
+        self.fs_dirty = False
         self.firing = set()
         self.err = []
         self.fd = 60
@@ -158,6 +183,9 @@ class Interp(Expander, Builtins):
 
     def read_alts(self, path, st):
         p = self.norm(path, st)
+        m = FD_PATH.match(p)
+        if m and st.ifds.get(int(m.group(1))) is not None:
+            return list(st.ifds[int(m.group(1))])
         if p in self.files:
             return list(self.files[p])
         if p in self.sinks or p in self.dirs:
@@ -329,7 +357,9 @@ class Interp(Expander, Builtins):
             fd, op, tparts = r[1], r[2], r[3]
             ts = self.word_str(tparts, st) if tparts else []
             t = ts[0] if ts else ""
-            if op in (">", ">>", ">|", "&>", "&>>") and OPAQUE not in t:
+            if op in ("<<", "<<-", "<<<", "<", "<>", "<&"):
+                self.open_in(r, st, st.ifds)
+            elif op in (">", ">>", ">|", "&>", "&>>") and OPAQUE not in t:
                 p = self.norm(t, st)
                 if p in ("/dev/null", "/dev/stdout", "/dev/stderr"):
                     continue
@@ -648,6 +678,8 @@ class Interp(Expander, Builtins):
 
     def n_s(self, node, st, inp):
         assigns, words, redirs = node[1], node[2], node[3]
+        if inp is None and st.ifds.get(0):
+            return self.run_ins(st, [Inp(t) for t in st.ifds[0]], lambda i: self.n_s(node, st, i))
         if not words:
             return self.with_redirs(redirs, st, inp, lambda i: self.assign_only(assigns, st), None) if redirs else self.assign_only(assigns, st)
         if redirs and len(words) == 1 and len(words[0]) == 1 and words[0][0][0] == "t" and words[0][0][1] == "exec":
@@ -665,22 +697,30 @@ class Interp(Expander, Builtins):
     def do_assigns(self, assigns, st):
         for name, sub, plus, parts in assigns:
             if parts and parts[0][0] == "arr":
-                items = []
-                for w in parts[0][1]:
-                    for alt in self.argv_alts([w], st)[:1]:
-                        items.extend(alt[0])
                 a = st.arr.setdefault(name, {})
                 if not plus:
                     a.clear()
-                base = len(a)
-                for i, v in enumerate(items):
-                    a[str(base + i)] = v
+                idx = len(a)
+                for w in parts[0][1]:
+                    kp, vw = self.arr_key(w)
+                    if kp is not None:
+                        key = self.word_str(kp, st)[0]
+                        k = key if name in st.assoc else str(self.safe_index(key, st))
+                        a[k] = (self.word_str(vw, st) or [""])[0]
+                        idx = int(k) + 1 if k.isdigit() else idx
+                        continue
+                    if w and w[0][0] == "t" and not w[0][2] and w[0][1].startswith("["):
+                        self.incomplete = True
+                    for alt in self.argv_alts([w], st)[:1]:
+                        for v in alt[0]:
+                            a[str(idx)] = v
+                            idx += 1
                 if "0" in a:
                     st.v.pop(name, None)
                 continue
             vals = self.word_str(parts, st)
             if sub is not None:
-                key = self.dq_text(sub, st) if name in st.assoc else self.safe_index(sub, st)
+                key = self.sub_key(sub, st) if name in st.assoc else self.safe_index(sub, st)
                 st.arr.setdefault(name, {})[key] = vals[0]
                 if name in st.v and "0" not in st.arr[name]:
                     st.arr[name]["0"] = st.v[name][0]
@@ -689,6 +729,19 @@ class Interp(Expander, Builtins):
                 old = st.get(name) or ("",)
                 vals = dedupe([o + v for o in old for v in vals])[:MAXALT]
             st.setv(name, vals)
+
+    def arr_key(self, w):
+        if not w or w[0][0] != "t" or w[0][2] or not w[0][1].startswith("["):
+            return None, None
+        key = []
+        for j, p in enumerate(w):
+            text = p[1][1:] if j == 0 else p[1]
+            if p[0] == "t" and not p[2] and "]=" in text:
+                k, _, v = text.partition("]=")
+                key.append(("t", k, False))
+                return key, ([("t", v, False)] if v else []) + list(w[j + 1:])
+            key.append(("t", text, p[2]) if p[0] == "t" else p)
+        return None, None
 
     def safe_index(self, sub, st):
         text = self.dq_text(sub, st) if ("$" in sub or "`" in sub) else sub
@@ -727,6 +780,7 @@ class Interp(Expander, Builtins):
         return out or [([], [])]
 
     def decl_arrays(self, words, st):
+        assoc = any(len(w) == 1 and w[0][0] == "t" and w[0][1].startswith("-") and "A" in w[0][1] for w in words)
         for w in words:
             arr = [p for p in w if p[0] == "arr"]
             if not arr or len(w) < 2 or w[0][0] != "t" or not w[0][1].endswith("="):
@@ -734,6 +788,8 @@ class Interp(Expander, Builtins):
             name = w[0][1][:-1]
             plus = name.endswith("+")
             name = name.rstrip("+")
+            if assoc:
+                st.assoc.add(name)
             self.do_assigns([(name, None, plus, [arr[0]])], st)
 
     def simple(self, assigns, words, st, inp):
@@ -802,9 +858,13 @@ class Interp(Expander, Builtins):
         if name in SHELLS:
             return self.shell_cmd(name, rest, penv, st, inp, depth)
         if name in STUBS:
+            self.fs_dirty = self.fs_dirty or may_create_dirs(name, rest)
             return self.emit(name, rest, revs, penv, st, inp)
+        if name in ("mkfifo", "mknod"):
+            self.incomplete = True
         text = inp.text[inp.pos:] if inp is not None else None
         if name in INERT_OUT and name not in ("date", "mktemp", "which", "type", "whoami", "id", "hostname", "uname", "logname"):
+            self.fs_dirty = self.fs_dirty or name in ("ln", "install")
             self.inert(name, rest, st)
             st.status = True if name in ("true", ":") else None
             return [""]
@@ -813,6 +873,7 @@ class Interp(Expander, Builtins):
             if inp is not None and name in ("cat", "tr", "cut", "head", "tail", "sort", "uniq", "grep", "sed", "awk", "rev", "wc"):
                 inp.pos = len(inp.text)
             return [res]
+        self.fs_dirty = self.fs_dirty or may_create_dirs(name, rest)
         return [OPAQUE]
 
     def emulate(self, name, args, stdin, st):
@@ -928,6 +989,7 @@ class Interp(Expander, Builtins):
         res = self.emulate(base, rest, text, st)
         if res is not None:
             return [res]
+        self.fs_dirty = self.fs_dirty or may_create_dirs(base, rest)
         return [OPAQUE]
 
     def run_files(self, alts, args, penv, st, inp):
@@ -1066,31 +1128,15 @@ class Interp(Expander, Builtins):
         sink = None
         err_files = []
         err_merge = False
+        loc = dict(st.ifds)
         for r in redirs:
             fd, op, tparts, heredoc = r[1], r[2], r[3], r[4]
-            if op in ("<<", "<<-"):
-                if heredoc is None:
+            if op in ("<<", "<<-", "<<<", "<", "<>", "<&"):
+                got = self.open_in(r, st, loc)
+                if got is not None:
+                    ins = [Inp(t) for t in got]
+                if op != "<&":
                     continue
-                if heredoc.quoted or heredoc.parts is None:
-                    texts = [heredoc.body or ""]
-                else:
-                    texts = self.word_str(heredoc.parts, st)
-                ins = [Inp(t) for t in texts]
-                continue
-            if op == "<<<":
-                ins = [Inp(t + "\n") for t in self.word_str(tparts, st)]
-                continue
-            if op in ("<", "<>") and (fd in (None, 0)):
-                ts = self.word_str(tparts, st)
-                texts = []
-                for t in ts:
-                    if OPAQUE in t:
-                        texts.append(OPAQUE)
-                        continue
-                    alts = self.read_alts(t, st)
-                    texts.extend(alts if alts is not None else [""])
-                ins = [Inp(t) for t in dedupe(texts)[:MAX_ALTS]]
-                continue
             if op in (">&", "<&"):
                 tgt = "".join(self.word_str(tparts, st)[:1]) if tparts else ""
                 if fd == 2 and op == ">&":
@@ -1131,7 +1177,17 @@ class Interp(Expander, Builtins):
                 err_files = [(t, op == ">>") for t in (self.word_str(tparts, st) if tparts else [])]
                 continue
         mark = len(self.err)
-        outs = run(ins[0]) if len(ins) == 1 else self.run_ins(st, ins, run)
+        added = {k: v for k, v in loc.items() if st.ifds.get(k) is not v}
+        saved = {k: st.ifds.get(k) for k in added}
+        st.ifds.update(added)
+        try:
+            outs = run(ins[0]) if len(ins) == 1 else self.run_ins(st, ins, run)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    st.ifds.pop(k, None)
+                else:
+                    st.ifds[k] = v
         if err_files or err_merge:
             caught = "".join(self.err[mark:])
             del self.err[mark:]
@@ -1142,6 +1198,53 @@ class Interp(Expander, Builtins):
                     if OPAQUE not in t:
                         self.write_file(t, caught, app, st)
         return self.route(outs, mode, targets, sink, st)
+
+    def in_texts(self, r, st):
+        op, tparts, heredoc = r[2], r[3], r[4]
+        if op in ("<<", "<<-"):
+            if heredoc is None:
+                return None
+            if heredoc.quoted or heredoc.parts is None:
+                return [heredoc.body or ""]
+            return self.word_str(heredoc.parts, st)
+        if op == "<<<":
+            return [t + "\n" for t in self.word_str(tparts, st)]
+        texts = []
+        for t in self.word_str(tparts, st) if tparts else []:
+            if OPAQUE in t:
+                texts.append(OPAQUE)
+                continue
+            alts = self.read_alts(t, st)
+            texts.extend(alts if alts is not None else [""])
+        return dedupe(texts)[:MAX_ALTS]
+
+    def open_in(self, r, st, table):
+        fd, op, tparts = r[1], r[2], r[3]
+        if op == "<&":
+            tgt = "".join(self.word_str(tparts, st)[:1]) if tparts else ""
+            if tgt == "-":
+                if isinstance(fd, int):
+                    table.pop(fd, None)
+                return None
+            held = table.get(int(tgt)) if tgt.isdigit() else None
+            texts = list(held) if held is not None else None
+        else:
+            texts = self.in_texts(r, st)
+        if texts is None:
+            return None
+        if fd is None or fd == 0:
+            if table is st.ifds:
+                table[0] = texts
+                return None
+            return texts
+        if isinstance(fd, str):
+            n = 10
+            while n in table:
+                n += 1
+            st.setv(fd[1:-1], (str(n),))
+            fd = n
+        table[fd] = texts
+        return None
 
     def run_ins(self, st, ins, run):
         outs = []

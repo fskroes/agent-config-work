@@ -5,6 +5,8 @@ import lazyre
 MAX_DEPTH = 48
 NAME_RE = lazyre.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 ASSIGN_RE = lazyre.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?(\+?)=")
+NAMED_FD = lazyre.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}(?=[<>])")
+TILDE_PFX = lazyre.compile(r"~([+-](?![A-Za-z0-9_.])|[A-Za-z0-9_.-]*)(?=/|:|$)")
 RESERVED = frozenset(("if", "then", "elif", "else", "fi", "while", "until", "do", "done", "for", "in", "case", "esac",
                       "select", "function", "{", "}", "!", "[[", "]]"))
 SPECIAL_VARS = "@*#?$!-"
@@ -174,6 +176,13 @@ class Parser:
     def lex_word(self):
         start = self.i
         s = self.s
+        m = NAMED_FD.match(s, self.i)
+        if m and not s.startswith("(", m.end() + 1):
+            self.i = m.end()
+            for op in REDIR_OPS:
+                if s.startswith(op, self.i):
+                    self.i += len(op)
+                    return ("o", op, "{" + m.group(1) + "}")
         m = re.compile(r"[0-9]+(?=[<>])").match(s, self.i)
         if m and not s.startswith("(", m.end() + 1):
             fd = int(m.group(0))
@@ -584,7 +593,32 @@ class Parser:
             return None
         rest = first[1][m.end():]
         value = ([("t", rest, False)] if rest else []) + list(parts[1:])
-        return (m.group(1), m.group(2), m.group(3) == "+", value)
+        return (m.group(1), m.group(2), m.group(3) == "+", self.assign_tilde(value))
+
+    @staticmethod
+    def assign_tilde(value):
+        out = []
+        for k, p in enumerate(value):
+            if p[0] != "t" or p[2] or "~" not in p[1]:
+                out.append(p)
+                continue
+            text, last = p[1], k == len(value) - 1
+            buf, i = [], 0
+            while i < len(text):
+                if text[i] == "~" and ((i == 0 and k == 0) or text[i - 1] == ":"):
+                    m = TILDE_PFX.match(text, i)
+                    if m and (m.end() < len(text) or last):
+                        if buf:
+                            out.append(("t", "".join(buf), False))
+                            buf = []
+                        out.append(("tilde", m.group(1)))
+                        i = m.end()
+                        continue
+                buf.append(text[i])
+                i += 1
+            if buf:
+                out.append(("t", "".join(buf), False))
+        return out
 
     def parts(self, ctx, term):
         s, n = self.s, self.n
@@ -840,7 +874,7 @@ class Parser:
         self.i = i + len(op)
         flavor = "d" if quoted else "p"
         term = "}/" if op.startswith("/") else "}"
-        arg = self.parts(flavor, term)
+        arg = self.parts("p" if op in PATTERN_OPS else flavor, term)
         arg2 = None
         if op.startswith("/") and self.i < n and s[self.i] == "/":
             self.i += 1
@@ -849,6 +883,9 @@ class Parser:
             raise ParseError("unterminated ${")
         self.i += 1
         return ("v", name, pre, (op, arg, arg2), quoted, sub, None)
+
+PATTERN_OPS = frozenset(("#", "##", "%", "%%", "/", "//", "/#", "/%", "^", "^^", ",", ",,"))
+
 
 def parse(text, deadline=None):
     p = Parser(text, 0, deadline)
