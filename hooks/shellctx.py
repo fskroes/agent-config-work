@@ -1,6 +1,8 @@
 import os
 import re
-import subprocess
+import lazyre
+
+subprocess = lazyre.Module("subprocess")
 
 QUERY_TIMEOUT = 2
 READ_LIMIT = 1 << 20
@@ -9,7 +11,7 @@ REV_PARSE_OK = {"--show-toplevel", "--git-dir", "--git-common-dir", "--is-inside
 BRANCH_QUERIES = (["branch", "--show-current"], ["rev-parse", "--abbrev-ref", "HEAD"],
                   ["symbolic-ref", "--short", "HEAD"], ["symbolic-ref", "--short", "-q", "HEAD"],
                   ["symbolic-ref", "-q", "--short", "HEAD"])
-CONFIG_QUERY = re.compile(r"--get(?:-all)?|--get-regexp|--list|-l")
+CONFIG_QUERY = lazyre.compile(r"--get(?:-all)?|--get-regexp|--list|-l")
 
 
 def head_branch(cwd):

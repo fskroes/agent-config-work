@@ -1,9 +1,10 @@
 import re
 import time
+import lazyre
 
 MAX_DEPTH = 48
-NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?(\+?)=")
+NAME_RE = lazyre.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+ASSIGN_RE = lazyre.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?(\+?)=")
 RESERVED = frozenset(("if", "then", "elif", "else", "fi", "while", "until", "do", "done", "for", "in", "case", "esac",
                       "select", "function", "{", "}", "!", "[[", "]]"))
 SPECIAL_VARS = "@*#?$!-"

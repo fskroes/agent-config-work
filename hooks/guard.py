@@ -94,10 +94,15 @@ Rules (each one names the CLAUDE.md section it enforces):
                     "antigravity"). git config agent.claudeDelegate allow lifts it; Fernando sets that key,
                     never an agent                                            ("Antigravity Harness Notes")
 """
-import collections, glob, importlib.util, json, os, posixpath, re, shlex, subprocess, sys, time
+import collections, errno, json, os, posixpath, re, shlex, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import agent_config
+import lazyre
+
+glob = lazyre.Module("glob")
+subprocess = lazyre.Module("subprocess")
+importlib_util = lazyre.Module("importlib.util")
 
 def __getattr__(name):
     if name in ("ALLOWED_COMMENT", "HEADER_COMMENT", "PROSE_WORDS", "allowed_comment"):
@@ -107,7 +112,7 @@ def __getattr__(name):
 
 
 HOME = os.path.expanduser("~")
-SCRATCH_REPO_RE = re.compile(r"/claude-\d+/[^/]+/[^/]+/scratchpad(?:/|$)")
+SCRATCH_REPO_RE = lazyre.compile(r"/claude-\d+/[^/]+/[^/]+/scratchpad(?:/|$)")
 LIVE_EDIT_ROOTS = tuple(os.path.join(HOME, d) + os.sep for d in
                         (".claude", ".codex", os.path.join(".copilot", "skills"), os.path.join(".copilot", "hooks"),
                          os.path.join(".gemini", "config"),
@@ -124,8 +129,8 @@ BANNED_PHRASES = ("here's the kicker", "here's the thing", "plot twist", "let me
                   "the bottom line", "make no mistake")
 AI_VOCAB = ("delve", "crucial", "comprehensive", "nuanced", "multifaceted", "furthermore", "moreover",
             "pivotal", "tapestry", "foster", "intricate", "vibrant", "fundamental", "interplay")
-AI_VOCAB_RE = re.compile(r"\b(?:" + "|".join(AI_VOCAB) + r")\b", re.I)
-PROD_REMOTE_OP = re.compile(
+AI_VOCAB_RE = lazyre.compile(r"\b(?:" + "|".join(AI_VOCAB) + r")\b", re.I)
+PROD_REMOTE_OP = lazyre.compile(
     r"\b(?:launchctl\s+(?:kickstart|bootout|bootstrap|stop|unload|load)\b"
     r"|systemctl\s+(?:restart|stop|reload|start)\b"
     r"|docker(?:\s+compose|-compose)\s+(?:up|down|restart)\b"
@@ -134,7 +139,7 @@ PROD_REMOTE_OP = re.compile(
     re.I,
 )
 MAIN = ("main", "master")
-SELF_MERGE_KEYS = re.compile(r"(agent|claude)(\.(selfmerge|selfmergeexclude|selfmergemethod|verifycmd|testcmd|verify|home|cleanup|cleanuphome|cleanupcap|comments|offload|claudedelegate))?",
+SELF_MERGE_KEYS = lazyre.compile(r"(agent|claude)(\.(selfmerge|selfmergeexclude|selfmergemethod|verifycmd|testcmd|verify|home|cleanup|cleanuphome|cleanupcap|comments|offload|claudedelegate))?",
                              re.I)
 SELF_MERGE_CONFIG = ("self-merge-config: Fernando sets agent.selfMerge, verifyCmd, testCmd, selfMergeExclude, "
                      "selfMergeMethod, verify, home, cleanup, cleanupHome, cleanupCap, comments, offload and claudeDelegate, never an agent. They decide what merges without Fernando, "
@@ -152,7 +157,7 @@ LOG_GIT_READERS = {"diff", "show", "log", "blame", "status", "ls-files", "grep"}
 LOG_COPIERS = {"cp", "rsync", "ditto", "install"}
 LOG_INTERPRETERS = {"python", "python3", "perl", "ruby", "node", "osascript", "php"}
 LOG_PROGRAMS = {"awk", "gawk", "sed"}
-HEREDOC_KEEP_LINE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1([^\n]*)\n(.*?)\n\s*\2\s*(?=\n|$)", re.S)
+HEREDOC_KEEP_LINE = lazyre.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1([^\n]*)\n(.*?)\n\s*\2\s*(?=\n|$)", re.S)
 CAPPED_RUN = "capped_run.py"
 CAPPED_RUN_PATH = os.environ.get("GUARD_CAPPED_RUN", os.path.join(HOME, ".claude", "scripts", CAPPED_RUN))
 METRICS_DIR = os.path.join(HOME, ".claude", "agent-metrics")
@@ -167,18 +172,21 @@ UNBOUNDED_MSG = ("unbounded-test: run heavy tests and builds through the memory 
                  "python3 ~/.claude/scripts/capped_run.py -- {cmd}. Options: --mem-gb (6), --timeout (900 s), --serial. "
                  "Two parallel runs without the cap can use all the memory of the machine."
                  )
-SECRET_REF = re.compile(r"claude-secret|\bSECRET_KEYCHAIN\b|\bdump-keychain\b")
+SECRET_REF = lazyre.compile(r"claude-secret|\bSECRET_KEYCHAIN\b|\bdump-keychain\b")
 SECRET_MSG = ("secret-read: the claude-secret Keychain items hold values Fernando typed on a phone; they must never reach the "
               "transcript. Use: python3 ~/.claude/scripts/secret.py run NAME -- <command> (NAME becomes an env var, "
               "output is redacted), or secret.py list for the names. To get a new one: secret.py ask NAME --why '...'")
 SECRET_FILES = {".secret", ".env", "secrets.env"}
-ADD_SKIP = re.compile(r"-[a-zA-Z]*[upien][a-zA-Z]*|--(update|patch|interactive|edit|dry-run|refresh)")
+ADD_SKIP = lazyre.compile(r"-[a-zA-Z]*[upien][a-zA-Z]*|--(update|patch|interactive|edit|dry-run|refresh)")
 STAGE_MSG = ("secret-stage: this git add would stage {files}. A credential file never enters git: add its name to "
              ".gitignore in this change (check with git check-ignore -v <file>), then stage again. Rule: AGENTS.md 'Safety'.")
 STAGE_DYNAMIC_MSG = ("secret-stage: this git add names a shell expansion ($VAR, $(...) or backticks) that the hook cannot "
                      "read, and git would stage {files} in this repo. Add those names to .gitignore in this change, or "
                      "name the paths literally. Rule: AGENTS.md 'Safety'.")
-DYNAMIC_ARG = re.compile(r"[$`]")
+DYNAMIC_ARG = lazyre.compile(r"[$`]")
+
+
+UNVERIFIED_ADD = "paths the guard could not check (too many arguments, or git did not answer in time)"
 
 
 def staged_secrets(d, rest, backtick=False):
@@ -189,11 +197,19 @@ def staged_secrets(d, rest, backtick=False):
     if dynamic:
         force = any(a in ("-f", "--force") or re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", a) for a in flags)
         rest = ["-A"] + (["-f"] if force else [])
-    try:
-        r = subprocess.run(["git", "-C", d, "add", "--dry-run", "--ignore-missing", *rest],
-                           capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return [], dynamic
+    r = None
+    for args in (rest, list(dict.fromkeys(rest))):
+        try:
+            r = subprocess.run(["git", "-C", d, "add", "--dry-run", "--ignore-missing", *args],
+                               capture_output=True, text=True, timeout=5)
+            break
+        except subprocess.SubprocessError:
+            return [UNVERIFIED_ADD], dynamic
+        except OSError as e:
+            if e.errno != errno.E2BIG:
+                return [], dynamic
+    if r is None:
+        return [UNVERIFIED_ADD], dynamic
     paths = re.findall(r"^add '(.*)'$", r.stdout, re.M)
     return sorted(p for p in paths if posixpath.basename(p) in SECRET_FILES), dynamic
 
@@ -212,7 +228,7 @@ def add_has_backtick(body):
     return False
 
 
-GLUED_REDIRECT = re.compile(r"(?:&>>?|[0-9]*>>?\|?)([^>]+)$")
+GLUED_REDIRECT = lazyre.compile(r"(?:&>>?|[0-9]*>>?\|?)([^>]+)$")
 
 
 def git(cwd, *args):
@@ -326,7 +342,7 @@ def decide(kind, reason):
                                    "permissionDecisionReason": f"[guard] {reason}"}}
 
 
-PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
+PATCH_FILE = lazyre.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
 
 
 def patch_paths(ti):
@@ -402,21 +418,21 @@ def check_edit(path, cwd=None):
     return None
 
 
-HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n(.*?)\n\s*\2\s*(?=\n|$)", re.S)
+HEREDOC = lazyre.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n(.*?)\n\s*\2\s*(?=\n|$)", re.S)
 WRAPPERS = {"env", "command", "builtin", "exec", "sudo", "time", "nohup", "nice", "xargs",
             "if", "then", "else", "elif", "do", "while", "until", "{", "}", "!"}
 SHELLS = {"bash", "sh", "zsh"}
 PATH_CMDS = {"rm", "rsync", "cp", "mv"}
 NEVER_EMPTY = {"HOME": "\x04", "PWD": "\x04", "OLDPWD": "\x04", "TMPDIR": "\x04", "USER": "\x04"}
 NAME = r"[A-Za-z_][A-Za-z0-9_]*"
-NAME_VALUE = re.compile(rf"({NAME})\+?=(.*)", re.S)
-VAR = re.compile(rf"\$(?:({NAME}|[0-9]+|[@*])|\{{({NAME}|[0-9]+|[@*])([^}}]*)\}})")
+NAME_VALUE = lazyre.compile(rf"({NAME})\+?=(.*)", re.S)
+VAR = lazyre.compile(rf"\$(?:({NAME}|[0-9]+|[@*])|\{{({NAME}|[0-9]+|[@*])([^}}]*)\}})")
 CLEARS = ("unset", "read", "local", "typeset", "declare", "readonly", "export", "mapfile", "readarray")
 OPENERS, CLOSERS = {"if", "while", "until", "for", "case", "select"}, {"fi", "done", "esac"}
 KEYWORDS = ("then", "do", "else", "elif", "{", "}", "!")
-RUNS_TEXT = re.compile(r"(?:\b(?:bash|sh|zsh)\b(?:[ \t]+\S+)*?[ \t]+-[a-zA-Z]*c[a-zA-Z]*[ \t]+|\beval\b[^;&|\n]*)\Z")
-SHELL_HEREDOC = re.compile(r"\b(?:bash|sh|zsh)\b[^;&|\n]*<<|<<[^\n]*\|\s*(?:sudo\s+)?(?:bash|sh|zsh)\b")
-REDIRECT = re.compile(r"[0-9]*(?:[<>]{1,2}|&>>?|>&)(\S*)")
+RUNS_TEXT = lazyre.compile(r"(?:\b(?:bash|sh|zsh)\b(?:[ \t]+\S+)*?[ \t]+-[a-zA-Z]*c[a-zA-Z]*[ \t]+|\beval\b[^;&|\n]*)\Z")
+SHELL_HEREDOC = lazyre.compile(r"\b(?:bash|sh|zsh)\b[^;&|\n]*<<|<<[^\n]*\|\s*(?:sudo\s+)?(?:bash|sh|zsh)\b")
+REDIRECT = lazyre.compile(r"[0-9]*(?:[<>]{1,2}|&>>?|>&)(\S*)")
 MORE_WRAPPERS = {"timeout", "setsid", "stdbuf", "ionice", "caffeinate"}
 VALUE_OPTS = {
     "sudo": ("-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U"), "env": ("-u", "-C", "-S", "-P"),
@@ -432,22 +448,22 @@ TEMP_DIRS = ("tmp", "private/tmp", "var/tmp", "var/folders", "private/var/folder
 _NAMED = r"(?:fernando|the reviewer)"
 _TOLD = r"(?:said|asked|requested|told|instructed|insisted|wants?|wanted|prefers?|preferred)"
 _ADVERB = r"(?:'s| has| had| have| just| also| explicitly| specifically| originally| previously)*"
-DIRECTIVE = re.compile(r"\b(?:never|always|must|not|don't|do not|no longer|stop|only)\b")
+DIRECTIVE = lazyre.compile(r"\b(?:never|always|must|not|don't|do not|no longer|stop|only)\b")
 HISTORY_PATTERNS = (
-    re.compile(rf"\b{_NAMED}{_ADVERB}\s+{_TOLD}\b"),
-    re.compile(rf"\b{_NAMED}\s+(?:does not|doesn't|did not|didn't|do not|don't)\s+want\b"),
-    re.compile(rf"\bper {_NAMED}\b"),
-    re.compile(rf"\brequested by {_NAMED}\b"),
-    re.compile(rf"\b{_NAMED}:\s"),
-    re.compile(rf"\b{_NAMED}'s\s+(?:request|instruction|instructions)\b"),
-    re.compile(rf"\b(?:per|at) {_NAMED}'s\s+(?:request|instruction|instructions|ask|feedback|review|comment|direction)\b"),
-    re.compile(r"\bas (?:you|fernando|the reviewer)\s+(?:requested|asked|instructed|said|wanted)\b"),
-    re.compile(r"\bas (?:requested|asked|instructed)(?:\s+by\b|\s*$|\s*[,.;:)\]]|\s+(?:in|on|during|earlier|before|above)\b)"),
-    re.compile(r"\b(?:per|at) (?:your|the user's|user's|the human's)\s+"
+    lazyre.compile(rf"\b{_NAMED}{_ADVERB}\s+{_TOLD}\b"),
+    lazyre.compile(rf"\b{_NAMED}\s+(?:does not|doesn't|did not|didn't|do not|don't)\s+want\b"),
+    lazyre.compile(rf"\bper {_NAMED}\b"),
+    lazyre.compile(rf"\brequested by {_NAMED}\b"),
+    lazyre.compile(rf"\b{_NAMED}:\s"),
+    lazyre.compile(rf"\b{_NAMED}'s\s+(?:request|instruction|instructions)\b"),
+    lazyre.compile(rf"\b(?:per|at) {_NAMED}'s\s+(?:request|instruction|instructions|ask|feedback|review|comment|direction)\b"),
+    lazyre.compile(r"\bas (?:you|fernando|the reviewer)\s+(?:requested|asked|instructed|said|wanted)\b"),
+    lazyre.compile(r"\bas (?:requested|asked|instructed)(?:\s+by\b|\s*$|\s*[,.;:)\]]|\s+(?:in|on|during|earlier|before|above)\b)"),
+    lazyre.compile(r"\b(?:per|at) (?:your|the user's|user's|the human's)\s+"
                r"(?:request|instruction|instructions|ask|feedback|review|comment|direction)\b"),
-    re.compile(r"\byou (?:told|asked|said to) (?:me|us)\b"),
-    re.compile(r"\bthe user (?:asked|requested|told) (?:me|us)\s+to\b"),
-    re.compile(r"\bthe user (?:said|asked) (?:never|always)\b"),
+    lazyre.compile(r"\byou (?:told|asked|said to) (?:me|us)\b"),
+    lazyre.compile(r"\bthe user (?:asked|requested|told) (?:me|us)\s+to\b"),
+    lazyre.compile(r"\bthe user (?:said|asked) (?:never|always)\b"),
 )
 HISTORY_MSG = ("history-comment: line {n} of {name} quotes a chat instruction ('{line}'). A comment states the rule or "
                "the reason as a fact about the code (what breaks, what it protects), not who asked for it. Rewrite it "
@@ -484,8 +500,8 @@ ANTIGRAVITY_FIELDS = (
     ("CodeContent", "content"),
     ("WaitMsBeforeAsync", "timeout"),
 )
-USER_REQUEST_TAG = re.compile(r"<user_request>(.*?)</user_request>", re.S)
-PATCH_HEAD = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+?)\s*$")
+USER_REQUEST_TAG = lazyre.compile(r"<user_request>(.*?)</user_request>", re.S)
+PATCH_HEAD = lazyre.compile(r"^\*\*\* (Add|Update|Delete) File: (.+?)\s*$")
 
 
 def history_hit(comment):
@@ -680,12 +696,12 @@ def existing_text(path, cwd=None):
         return ""
 
 
-NEW_DOC_SUFFIX = re.compile(r"\.md$", re.I)
+NEW_DOC_SUFFIX = lazyre.compile(r"\.md$", re.I)
 NEW_DOC_ROOT = os.path.join(HOME, ".claude") + os.sep
-NEW_DOC_SCRATCH = re.compile(r"^(?:/private)?/tmp/claude-\d+/[^/]+/[^/]+/scratchpad/")
-NEW_DOC_SKILL = re.compile(r"^(?:\.claude|claude|codex)/skills/[^/]+/")
-NEW_DOC_HOME = re.compile(r"^(?:repos|docs)/[^/]")
-ASKS_FOR_DOC = re.compile(r"\bmarkdown\b|\.md\b|\breadmes?\b|\bdoc(?:s|uments?|umentation)?\b", re.I)
+NEW_DOC_SCRATCH = lazyre.compile(r"^(?:/private)?/tmp/claude-\d+/[^/]+/[^/]+/scratchpad/")
+NEW_DOC_SKILL = lazyre.compile(r"^(?:\.claude|claude|codex)/skills/[^/]+/")
+NEW_DOC_HOME = lazyre.compile(r"^(?:repos|docs)/[^/]")
+ASKS_FOR_DOC = lazyre.compile(r"\bmarkdown\b|\.md\b|\breadmes?\b|\bdoc(?:s|uments?|umentation)?\b", re.I)
 NEW_DOC_MSG = ("new-doc: {name} would be a new Markdown file in a git repo, and this turn's prompt asks for no "
                "Markdown, doc or README. Documentation is the code, its tests and the commit message; "
                "a new doc is a decision for Fernando. Put the reason in the commit message, keep notes "
@@ -1395,18 +1411,18 @@ def secret_reach(body):
 
 SUDO_MSG = ("sudo: this command runs sudo. Never run it yourself. Give Fernando the command to run, marked as "
             "Fernando's to execute, and say why it needs sudo.")
-STDOUT_REDIRECT = re.compile(r"(?:1|&)?>>?\|?(?!&)\S*")
-BASE64_DECODE = re.compile(r"-[a-zA-Z]*[dD][a-zA-Z]*|-decode|--decode")
+STDOUT_REDIRECT = lazyre.compile(r"(?:1|&)?>>?\|?(?!&)\S*")
+BASE64_DECODE = lazyre.compile(r"-[a-zA-Z]*[dD][a-zA-Z]*|-decode|--decode")
 BASE64_PASSIVE = {"head", "tail", "cat", "tr", "fold", "cut"}
 BASE64_FILTERS = {"grep", "egrep", "fgrep", "rg"}
-HEREDOC_MARK = re.compile(r"<<-?\s*(['\"]?)[A-Za-z_][A-Za-z0-9_]*\1")
-BASE64_QUIET = re.compile(r"-[a-zA-Z]*[cql][a-zA-Z]*|--(?:count|quiet|silent|files-with-matches)")
-GREP_QUIET = re.compile(r"-[a-zA-Z]*L[a-zA-Z]*|--files-without-match")
+HEREDOC_MARK = lazyre.compile(r"<<-?\s*(['\"]?)[A-Za-z_][A-Za-z0-9_]*\1")
+BASE64_QUIET = lazyre.compile(r"-[a-zA-Z]*[cql][a-zA-Z]*|--(?:count|quiet|silent|files-with-matches)")
+GREP_QUIET = lazyre.compile(r"-[a-zA-Z]*L[a-zA-Z]*|--files-without-match")
 BASE64_OUTPUT = {"-o", "-out", "--output"}
 ENCODED_MSG = ("base64: this command prints base64 text into the transcript. Base64 data can trigger safety filters "
               "and fills the context. Write it to a file (> out.b64, or -o out.b64) and read the part you need.")
-PR_TESTED = re.compile(r"\b(?:test\w*|verif\w*|ran|eval\w*|checked)\b", re.I)
-PR_OUTCOME = re.compile(r"\b(?:outcomes?|metrics?|measur\w*)\b", re.I)
+PR_TESTED = lazyre.compile(r"\b(?:test\w*|verif\w*|ran|eval\w*|checked)\b", re.I)
+PR_OUTCOME = lazyre.compile(r"\b(?:outcomes?|metrics?|measur\w*)\b", re.I)
 PR_FLAGS = {"--title": "title", "--body": "body", "--body-file": "file", "-t": "title", "-b": "body", "-F": "file"}
 PR_BODY_MSG = ("pr-body: this gh pr create is missing: {missing}. A PR states a title, what changed, how it was "
                "tested and the outcome (the metric or the behavior) it moves. {how}Pass the text with --body or "
@@ -1610,8 +1626,8 @@ def check_pr_body(rest, cwd, heredocs):
 
 def repo_check_module():
     path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "scripts", "repo_check.py")
-    spec = importlib.util.spec_from_file_location("repo_check", path)
-    mod = importlib.util.module_from_spec(spec)
+    spec = importlib_util.spec_from_file_location("repo_check", path)
+    mod = importlib_util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
@@ -1688,21 +1704,21 @@ def commit_comment_decision(cdir, commit_args, adds):
                           + " ".join(problems[:3]))
 
 
-PATH_VAR_REF = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
-DEFAULT_HEAD_CMD = re.compile(
+PATH_VAR_REF = lazyre.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
+DEFAULT_HEAD_CMD = lazyre.compile(
     r"^git(?:\s+-C\s+([^\s;|&`$()]+))?\s+(?:"
     r"symbolic-ref(?:\s+-(?:q|-[a-z-]+))*\s+refs/remotes/origin/HEAD"
     r"|rev-parse(?:\s+-(?:q|-[a-z-]+))*\s+origin/HEAD"
     r")(?:\s+2>/dev/null)?$"
 )
-DEFAULT_HEAD_SUB = re.compile(
+DEFAULT_HEAD_SUB = lazyre.compile(
     r"^\$\(\s*git(?:\s+-C\s+([^\s;|&`$()]+))?\s+(?:"
     r"symbolic-ref(?:\s+-(?:q|-[a-z-]+))*\s+refs/remotes/origin/HEAD"
     r"|rev-parse(?:\s+-(?:q|-[a-z-]+))*\s+origin/HEAD"
     r")(?:\s+2>/dev/null)?\s*\)$"
 )
-PENDING_SUB_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=\$$")
-ORIGIN_STRIP_VAR = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?:#origin/|##\*/)\}$")
+PENDING_SUB_ASSIGN = lazyre.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=\$$")
+ORIGIN_STRIP_VAR = lazyre.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?:#origin/|##\*/)\}$")
 
 
 def expand_path_vars(value, env_vars):
@@ -1924,11 +1940,11 @@ def check_bash(cmd, cwd):
     return None
 
 
-TRIAGE_SIZE = re.compile(r"^\W*Size:(?![^\n]*small\s*\|\s*medium\s*\|\s*large)\W*(small|medium|large)\b", re.I | re.M)
-TRIAGE_OTHER = re.compile(r"^\W*(Tests|Agents|Branch|End)\W*:", re.I | re.M)
-TRIAGE_INTENT = re.compile(r"^\W*Intent\W*:(.*)$", re.I | re.M)
+TRIAGE_SIZE = lazyre.compile(r"^\W*Size:(?![^\n]*small\s*\|\s*medium\s*\|\s*large)\W*(small|medium|large)\b", re.I | re.M)
+TRIAGE_OTHER = lazyre.compile(r"^\W*(Tests|Agents|Branch|End)\W*:", re.I | re.M)
+TRIAGE_INTENT = lazyre.compile(r"^\W*Intent\W*:(.*)$", re.I | re.M)
 INTENT_MIN_WORDS = 3
-INTENT_PLACEHOLDER = re.compile(
+INTENT_PLACEHOLDER = lazyre.compile(
     r"<.*"
     r"|(?:(?:same|identical) (?:as|to)|copy of|repeat of|see|refer to|per|as (?:in|per))(?: the)?"
     r"(?: user['’]?s?| original| above)?"
@@ -1953,7 +1969,7 @@ TRIAGE_MSG_COPILOT = ("triage: no triage block with an Intent line was printed i
                       f"<worktree path> / End: <where the task stops>. {INTENT_RULE}. Rule: AGENTS.md 'Task sizing'.")
 
 
-TRIAGE_EXEMPT = re.compile(r"/claude-\d+/[^\n]*/scratchpad/|/\.claude/projects/[^/]+/memory/")
+TRIAGE_EXEMPT = lazyre.compile(r"/claude-\d+/[^\n]*/scratchpad/|/\.claude/projects/[^/]+/memory/")
 
 
 def intent_ok(value):
@@ -2086,7 +2102,7 @@ def check_triage(p, paths=None, copilot=False):
 
 
 SUBAGENT_WAIT_MS = 270000
-WAIT_SHAPED = re.compile(r"(^|[;&|(!\n]\s*)(until|while|wait)\b|\bsleep\s+[\d$\"'.]|"
+WAIT_SHAPED = lazyre.compile(r"(^|[;&|(!\n]\s*)(until|while|wait)\b|\bsleep\s+[\d$\"'.]|"
                          r"\btail\b[^;&|\n]*\s(-[a-zA-Z]*[fF]\b|--follow\b)", re.M)
 SUBAGENT_WAIT_MSG = ("subagent-wait: a sub-agent's prompt cache lives 5 minutes. A foreground wait of more "
                      "than 270 s lets it expire, and the next request writes your whole context again (12x the "
@@ -2120,7 +2136,7 @@ try:
     FRESH_SESSION_TOKENS = int(os.environ.get("GUARD_FRESH_SESSION_TOKENS") or 150000)
 except ValueError:
     FRESH_SESSION_TOKENS = 150000
-WORKTREE_NEXT = re.compile(r"(^|[;&|(\n])\s*(\w+=\S*\s+)*(env\s+)?((ba|z)?sh\s+(-\w+\s+)*)?(\S*/)?worktree-next\.sh\b",
+WORKTREE_NEXT = lazyre.compile(r"(^|[;&|(\n])\s*(\w+=\S*\s+)*(env\s+)?((ba|z)?sh\s+(-\w+\s+)*)?(\S*/)?worktree-next\.sh\b",
                            re.M)
 FRESH_SESSION_MSG = ("fresh-session: this session holds {k}k tokens of context, and every request re-reads all of "
                      "it. Do not start the next task here. Finish this task at its End line, then tell Fernando "
@@ -2143,7 +2159,7 @@ OFFLOAD_AGENT_TOOLS = ("Agent", "Task")
 OFFLOAD_ISOLATIONS = ("worktree", "remote")
 OFFLOAD_THREADS = 3
 T3_ENVIRONMENT_FILE = os.path.join(HOME, ".t3", "userdata", "environment-id")
-WORKTREE_VARIANT = re.compile(r"(^|[;&|(\n])\s*(\w+=\S*\s+)*(env\s+)?((ba|z)?sh\s+(-\w+\s+)*)?(\S*/)?worktree-child\.sh\b[^;&|\n]*--variant\b",
+WORKTREE_VARIANT = lazyre.compile(r"(^|[;&|(\n])\s*(\w+=\S*\s+)*(env\s+)?((ba|z)?sh\s+(-\w+\s+)*)?(\S*/)?worktree-child\.sh\b[^;&|\n]*--variant\b",
                               re.M)
 OFFLOAD_MSG = ("offload: {what} is heavy agent work, and this machine is a production host (git config "
                "agent.offload deny): worktrees fill its disk and builders compete with production for RAM. "

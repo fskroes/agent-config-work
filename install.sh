@@ -23,7 +23,7 @@ this script runs again.
 
 Writes only: ~/.local/share/agent-config-work/{rendered,rendered.*,install.lock}, ~/.copilot/skills/<each folder in
 skills/>, ~/.copilot/copilot-instructions.md,
-~/.copilot/hooks/{guard.json,guard.py,agent_config.py,comment_scan.py}, ~/.claude/scripts/<each file in scripts/>,
+~/.copilot/hooks/{guard.json,guard.py,guard_main.py,agent_config.py,comment_scan.py}, ~/.claude/scripts/<each file in scripts/>,
 the commit hooks of the repos (see "Repo hooks"), the keys of work-settings.json in ~/.copilot/settings.json, and the marker ~/.copilot/.agent-config-profile
 (`work`: the personal install.sh of agent-config stops on this machine). Idempotent. Anything
 it replaces is moved to ~/agent-config-work-backup-<timestamp>/, except the marker, which is
@@ -82,7 +82,7 @@ CSET="$HOME/.copilot/settings.json"
 WSET="$REPO/work-settings.json"
 RENDER="$HOME/.local/share/agent-config-work/rendered"
 
-for f in copilot-instructions.md work-settings.json hooks/guard.json hooks/guard.py hooks/agent_config.py \
+for f in copilot-instructions.md work-settings.json hooks/guard.json hooks/guard.py hooks/guard_main.py hooks/agent_config.py \
          hooks/comment_scan.py scripts/agent-config.sh scripts/repo_check.py scripts/repo-hooks.sh; do
   [[ -f "$REPO/$f" ]] || { echo "  STOP: missing in this export: $f" >&2; exit 1; }
 done
@@ -256,6 +256,7 @@ fi
 echo "copilot hooks, worktree scripts, capped_run.py:"
 link hooks/guard.json "$HOME/.copilot/hooks/guard.json"
 link hooks/guard.py   "$HOME/.copilot/hooks/guard.py"
+link hooks/guard_main.py "$HOME/.copilot/hooks/guard_main.py"
 link hooks/agent_config.py "$HOME/.copilot/hooks/agent_config.py"
 link hooks/comment_scan.py "$HOME/.copilot/hooks/comment_scan.py"
 for f in "$REPO"/scripts/*; do

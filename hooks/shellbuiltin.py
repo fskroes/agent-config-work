@@ -3,6 +3,7 @@ import re
 import shlex
 
 import shellawk
+import lazyre
 from shellcall import Call, cat
 from shellexpand import OPAQUE, ExitShell, Inp, LoopCtl, ReturnFn
 
@@ -23,10 +24,10 @@ WRAPPERS = {
 }
 SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh", "mksh", "rbash"))
 SUDO_ARG = frozenset(("-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "-c", "-a"))
-STR = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
-MARK = re.compile("\x01(\\d+)\x01")
-PIPE = re.compile(r"\|&|(?<!\|)\|(?!\|)")
-SYSTEM = re.compile(r"\bsystem\s*\(")
+STR = lazyre.compile(r'"((?:[^"\\\n]|\\.)*)"')
+MARK = lazyre.compile("\x01(\\d+)\x01")
+PIPE = lazyre.compile(r"\|&|(?<!\|)\|(?!\|)")
+SYSTEM = lazyre.compile(r"\bsystem\s*\(")
 ESC = {"n": "\n", "t": "\t", "\\": "\\", '"': '"', "/": "/", "r": "\r"}
 
 

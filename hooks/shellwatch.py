@@ -5,13 +5,14 @@ import select
 import signal
 import sys
 import time
+import lazyre
 
 CHILD_BUDGET = 2.2
 PARENT_BUDGET = 3.2
 BIG_COMMAND = 1 << 20
 RECURSION = 5000
 
-SENSITIVE = re.compile(
+SENSITIVE = lazyre.compile(
     r"(?<![a-z0-9_])(?:git|gh|rm|rsync|cp|mv|sudo|doas|kubectl|ssh|scp|security|wrangler|fly|flyctl|vercel|npx|pnpx|bunx|"
     r"mini|eval|source|xargs|find)(?![a-z0-9_])|\.env|\.secret|secrets\.env|claude-secret|keychain|selfmerge|self-merge|"
     r"no-verify|--force|-rf|\$|`|push|merge|commit|checkout|switch|config|reset|clean|alias|trap|base64|printf|\\x[0-9a-f]|\\[0-7]{3}|<<|bash|zsh|dash|ksh|(?<![a-z0-9_])sh(?![a-z0-9_])")

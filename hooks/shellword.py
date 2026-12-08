@@ -1,5 +1,7 @@
 import os
+import posixpath
 import re
+import lazyre
 
 from shellexpand import DEFAULT_IFS, MAXALT, OPAQUE, Arith, glob_match, glob_to_re, has_glob, norm_path
 from shellparse import Parser, ansi_c
@@ -11,9 +13,9 @@ CONSTS = {"$": "4242", "!": "4243", "-": "hB", "0": "bash", "RANDOM": "12345", "
           "EUID": "501", "PPID": "1", "BASHPID": "4242", "EPOCHSECONDS": "1767225600", "BASH_VERSION": "5.2.0",
           "OSTYPE": "darwin", "HOSTTYPE": "arm64", "HOSTNAME": "host", "SHLVL": "1", "COLUMNS": "80", "LINES": "24",
           "BASH_COMMAND": "", "EPOCHREALTIME": "1767225600.000000", "SRANDOM": "12345"}
-GLOB_ESC = re.compile(r"([\\*?\[\]])")
-SEQ = re.compile(r"^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$")
-CSEQ = re.compile(r"^([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?$")
+GLOB_ESC = lazyre.compile(r"([\\*?\[\]])")
+SEQ = lazyre.compile(r"^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$")
+CSEQ = lazyre.compile(r"^([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?$")
 MAX_TEXT = 20000
 DEFAULT_OPS = frozenset((":-", "-", ":=", "=", ":?", "?", ":+", "+"))
 
@@ -125,6 +127,10 @@ def shquote(s):
     return "'" + s.replace("'", "'\\''") + "'"
 
 
+EV_PATH = lazyre.compile(r"[^\s'\"`;|&)<>]*")
+EMPTY_LEAD = frozenset(" \t\n=:;|&()<>'\"`${[")
+
+
 class Expander:
     def init_exp(self):
         self.ptext = {}
@@ -180,7 +186,20 @@ class Expander:
                     a.extend(pa[0])
             else:
                 alts = product(alts, pa)
+        for a in alts:
+            self.mark_empty_lead(a)
         return alts
+
+    def mark_empty_lead(self, chunks):
+        last = ""
+        for i in range(len(chunks) - 1):
+            text, mode, cev = chunks[i]
+            if cev and text == "" and chunks[i + 1][0].startswith("/") and (not last or last in EMPTY_LEAD):
+                rest = "".join(" " if m == "s" else t for t, m, _ in chunks[i + 1:])
+                key = EV_PATH.match(rest).group().rstrip("/")
+                if key and OPAQUE not in key and len(self.rules.evpaths) < 256:
+                    self.rules.evpaths.update((key, posixpath.normpath(key)))
+            last = " " if mode == "s" else (text[-1:] or last)
 
     def part_chunks(self, p, st):
         k = p[0]

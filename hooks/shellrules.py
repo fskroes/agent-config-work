@@ -1,8 +1,10 @@
+import fnmatch
 import json
 import os
 import posixpath
 import re
 import shlex
+import lazyre
 
 try:
     import pwd
@@ -27,9 +29,9 @@ SECRET_NAMES = ("/.env", "/.secret", "/secrets.env")
 KUBE_MUTATE = frozenset(("apply", "delete", "patch", "replace", "scale", "create", "edit", "set", "label", "annotate",
                          "drain", "cordon", "uncordon", "taint", "expose", "autoscale", "run", "rollout"))
 KUBE_ROLLOUT = frozenset(("restart", "undo", "pause", "resume"))
-SERVICE_RE = re.compile(r"(?:systemctl|service|pm2|launchctl|supervisorctl)\b[^;|&]*\b(?:restart|stop|reload|kickstart|"
+SERVICE_RE = lazyre.compile(r"(?:systemctl|service|pm2|launchctl|supervisorctl)\b[^;|&]*\b(?:restart|stop|reload|kickstart|"
                         r"unload|disable|kill)\b|\b(?:reboot|shutdown|poweroff)\b", re.I)
-BRANCH_SHAPE = re.compile(r"(?:feature|feat|fix|bugfix|hotfix|release|chore|[a-z]+\.[a-z]+)/[\w.-]+$")
+BRANCH_SHAPE = lazyre.compile(r"(?:feature|feat|fix|bugfix|hotfix|release|chore|[a-z]+\.[a-z]+)/[\w.-]+$")
 GH_BUILTINS = frozenset(("pr", "issue", "api", "repo", "alias", "auth", "run", "release", "workflow", "gist", "config",
                          "secret", "label"))
 KNOWN_SUBS = frozenset(("status", "log", "diff", "show", "branch", "tag", "fetch", "pull", "stash", "restore", "mv", "rm",
@@ -39,10 +41,10 @@ GIT_NOARG = frozenset(("-p", "--paginate", "-P", "--no-pager", "--no-replace-obj
                        "--no-advice", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
                        "--icase-pathspecs", "--no-lazy-fetch"))
 GIT_LONGARG = ("--git-dir", "--work-tree", "--namespace", "--super-prefix")
-LOOSE_SELF_MERGE = re.compile(r"self.?merge", re.I)
-SELF_MERGE = re.compile(r"(?:agent|claude)\.self.?merge", re.I)
-CONFIG_FILE = re.compile(r"(?:^|/)(?:\.gitconfig|config|gitconfig|\.git/config)$")
-MERGE_API = re.compile(r"pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|enqueuePullRequest|enablePullRequestAutoMerge")
+LOOSE_SELF_MERGE = lazyre.compile(r"self.?merge", re.I)
+SELF_MERGE = lazyre.compile(r"(?:agent|claude)\.self.?merge", re.I)
+CONFIG_FILE = lazyre.compile(r"(?:^|/)(?:\.gitconfig|config|gitconfig|\.git/config)$")
+MERGE_API = lazyre.compile(r"pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|enqueuePullRequest|enablePullRequestAutoMerge")
 OPT = None
 
 
@@ -273,6 +275,7 @@ class Rules:
         self.gh_alias = {}
         self.follow = []
         self.seen = set()
+        self.evpaths = set()
 
     def hit(self, rule, kind, reason):
         k = (rule, reason)
@@ -343,6 +346,9 @@ class Rules:
             elif name == "vercel" and any(a in ("--prod", "--production") for a in argv):
                 self.hit("production-confirm", "ask", "vercel --prod")
 
+    def ev_derived(self, a, n):
+        return any(a == k or n == k or a.startswith(k + "/") or n.startswith(k + "/") for k in self.evpaths)
+
     def empty_var_path(self, name, call):
         for a, ev in zip(call.argv, call.ev):
             if not a.startswith("/"):
@@ -350,12 +356,13 @@ class Rules:
             n = flat_path(a)
             top = n.strip("/").split("/")[0]
             if top in PROTECTED_TOP or top == "":
-                if ev or self.system_path(a, n):
+                if ev or self.ev_derived(a, n) or self.system_path(a, n):
                     self.hit("empty-var-path", "ask", "%s %s: this path is a folder at / (an empty variable can build it); confirm it" % (name, a))
                     return
 
     def system_path(self, a, n):
-        return not (OPAQUE in a or n == "/" or n.startswith(SAFE_PREFIXES) or n.startswith(self.home + "/"))
+        m = n + "/" if a.endswith("/") and not n.endswith("/") else n
+        return not (OPAQUE in a or n == "/" or m.startswith(SAFE_PREFIXES) or m.startswith(self.home + "/"))
 
     def rm_root_like(self, argv, cwd):
         for a in argv:
@@ -448,8 +455,47 @@ class Rules:
         args, dry, dynamic = self.add_args(args, cwd, stdin)
         dynamic = dynamic or any(OPAQUE in a for a in args)
         found, dyn = self.ctx.staged(cwd, args, dynamic)
+        found = list(found) + self.written_stage(args, cwd)
         if found:
             self.hit("secret-stage", "ask" if dry else "deny", "git add stages " + ", ".join(found[:3]))
+
+    def written_stage(self, args, cwd):
+        paths = self.ctx.written_secrets()
+        flags = [a for a in args[:args.index("--")] if a.startswith("-")] if "--" in args else [a for a in args if a.startswith("-")]
+        if not paths or any(re.fullmatch(r"-[a-zA-Z]*[upie][a-zA-Z]*|--(update|patch|interactive|edit|refresh)", f) for f in flags):
+            return []
+        force = any(f == "--force" or re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", f) for f in flags)
+        live = cwd
+        while live not in ("", "/") and not os.path.isdir(live):
+            live = posixpath.dirname(live)
+        root = self.ctx.g.git(live, "rev-parse", "--show-toplevel")
+        if not root:
+            return []
+        root, cwd = os.path.realpath(root), os.path.realpath(cwd)
+        paths = [os.path.realpath(p) for p in paths]
+        flags_done = False
+        specs = []
+        for a in args:
+            if not flags_done and a == "--":
+                flags_done = True
+            elif flags_done or not a.startswith("-"):
+                specs.append(a)
+        if not specs and any(f == "--all" or re.fullmatch(r"-[a-zA-Z]*A[a-zA-Z]*", f) for f in flags):
+            specs = [root]
+        hits = []
+        for p in paths:
+            if not (p == root or p.startswith(root + "/")) or not any(self.spec_covers(s, p, cwd) for s in specs):
+                continue
+            if not force and self.ctx.g.git(root, "check-ignore", "-q", "--", p) is not None:
+                continue
+            hits.append(posixpath.relpath(p, root))
+        return sorted(hits)
+
+    def spec_covers(self, spec, path, cwd):
+        if spec.startswith(":") or OPAQUE in spec:
+            return True
+        a = posixpath.normpath(posixpath.join(cwd, spec))
+        return path == a or path.startswith(a.rstrip("/") + "/") or any(c in a for c in "*?[") and fnmatch.fnmatchcase(path, a)
 
     def add_args(self, args, cwd, stdin):
         out, dry, dynamic, src, nul, i = [], False, False, None, False, 0

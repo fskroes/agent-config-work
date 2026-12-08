@@ -31,6 +31,10 @@ class CtxProxy:
     def read(self, path, cwd):
         return self.__dict__["ip"].ctx_read(path, cwd)
 
+    def written_secrets(self):
+        secret = self.__dict__["ctx"].g.SECRET_FILES
+        return [p for p in self.__dict__["ip"].files if posixpath.basename(p) in secret and not os.path.exists(p)]
+
     def pr_create(self, args, cwd, stdin):
         ctx = self.__dict__["ctx"]
         ctx.virtual = self.__dict__["ip"].ctx_file

@@ -1,8 +1,9 @@
 import re
+import lazyre
 
 from shellexpand import OPAQUE, printf_format
 
-TOKEN = re.compile(
+TOKEN = lazyre.compile(
     r'[ \t]*(?:(?P<cmt>#[^\n]*)|(?P<str>"(?:[^"\\\n]|\\.)*")|(?P<num>\d+(?:\.\d+)?)|(?P<fld>\$\s*(?:\d+|NF))'
     r'|(?P<id>[A-Za-z_]\w*)|(?P<op>[(){}\[\],;|=]|\n))')
 ESC = {"n": "\n", "t": "\t", "\\": "\\", '"': '"', "/": "/", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
