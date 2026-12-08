@@ -5,7 +5,7 @@ import shlex
 import shellawk
 import lazyre
 from shellcall import Call, cat
-from shellexpand import OPAQUE, ExitShell, Inp, LoopCtl, ReturnFn
+from shellexpand import OPAQUE, ArithUnknown, ExitShell, Inp, LoopCtl, ReturnFn
 from shellparse import ParseError
 
 ENV_S_VAR = lazyre.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -472,10 +472,15 @@ class Builtins:
         val = None
         for a in rest:
             if OPAQUE in a:
+                self.arith_taint(a, st)
                 st.status = None
                 return [""]
             try:
                 val = self.arith_int(a, st)
+            except ArithUnknown:
+                self.arith_taint(a, st)
+                st.status = None
+                return [""]
             except (ValueError, RecursionError, OverflowError, ZeroDivisionError):
                 st.status = None
                 return [""]
@@ -578,7 +583,7 @@ class Builtins:
             if a[0] in ("-v", "-V"):
                 names = [x for x in a[1:] if not x.startswith("-")]
                 st.status = None
-                return ["".join("/usr/bin/%s\n" % n for n in names)]
+                return ["".join("/usr/bin/%s\n" % n for n in names), ""]
             if a[0] == "--":
                 a = a[1:]
                 break
@@ -602,7 +607,7 @@ class Builtins:
     def b_hash(self, rest, revs, penv, st, inp, depth):
         if rest[:1] == ["-r"]:
             st.hashed.clear()
-        elif rest[:1] == ["-p"] and len(rest) >= 3:
+        elif rest[:1] == ["-p"] and len(rest) >= 3 and rest[1]:
             st.hashed[rest[2]] = rest[1]
         st.status = True
         return [""]
@@ -615,7 +620,7 @@ class Builtins:
 
     def b_which(self, rest, revs, penv, st, inp, depth):
         st.status = None
-        return ["".join("/usr/bin/%s\n" % n for n in rest if not n.startswith("-"))]
+        return ["".join("/usr/bin/%s\n" % n for n in rest if not n.startswith("-")), ""]
 
     def b_alias(self, rest, revs, penv, st, inp, depth):
         for a in rest:

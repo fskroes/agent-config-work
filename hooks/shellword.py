@@ -3,16 +3,20 @@ import posixpath
 import re
 import lazyre
 
-from shellexpand import DEFAULT_IFS, MAXALT, OPAQUE, Arith, glob_match, glob_to_re, has_glob, norm_path
+from shellexpand import DEFAULT_IFS, MAXALT, OPAQUE, Arith, ArithUnknown, glob_match, glob_to_re, has_glob, norm_path
 from shellparse import Parser, ansi_c
 
 CAP = 64
 BRACE_LIMIT = 512
 PLACE = 0xF0000
-CONSTS = {"$": "4242", "!": "4243", "-": "hB", "0": "bash", "RANDOM": "12345", "LINENO": "1", "SECONDS": "0", "UID": "501",
-          "EUID": "501", "PPID": "1", "BASHPID": "4242", "EPOCHSECONDS": "1767225600", "BASH_VERSION": "5.2.0",
-          "OSTYPE": "darwin", "HOSTTYPE": "arm64", "HOSTNAME": "host", "SHLVL": "1", "COLUMNS": "80", "LINES": "24",
-          "BASH_COMMAND": "", "EPOCHREALTIME": "1767225600.000000", "SRANDOM": "12345"}
+VOLATILE = frozenset(("$", "!", "RANDOM", "LINENO", "SECONDS", "UID", "EUID", "PPID", "BASH_VERSION", "OSTYPE", "HOSTTYPE",
+                      "MACHTYPE", "HOSTNAME", "SHLVL", "BASH", "BASH_SOURCE", "BASH_LINENO", "BASH_ARGV", "BASH_ARGC",
+                      "BASH_SUBSHELL", "OPTIND", "HISTCMD", "COMP_CWORD", "COMP_LINE", "COMP_POINT", "DIRSTACK", "GROUPS",
+                      "PIPESTATUS", "BASH_VERSINFO"))
+UNSET_32 = frozenset(("BASHPID", "EPOCHSECONDS", "EPOCHREALTIME", "SRANDOM", "COLUMNS", "LINES"))
+VOLATILE_ARRAYS = frozenset(("BASH_VERSINFO", "BASH_SOURCE", "BASH_LINENO", "BASH_ARGV", "BASH_ARGC", "DIRSTACK", "GROUPS",
+                             "PIPESTATUS", "BASH_REMATCH"))
+ARITH_ASSIGN = lazyre.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)|(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)\s*(?:\+\+|--)")
 GLOB_ESC = lazyre.compile(r"([\\*?\[\]])")
 SEQ = lazyre.compile(r"^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$")
 CSEQ = lazyre.compile(r"^([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?$")
@@ -440,11 +444,20 @@ class Expander:
 
     def arith_text(self, text, st):
         if OPAQUE in text:
+            self.arith_taint(text, st)
             return OPAQUE
         try:
             return str(self.arith_int(text, st))
+        except ArithUnknown:
+            self.arith_taint(text, st)
+            return OPAQUE
         except (ValueError, RecursionError, OverflowError, ZeroDivisionError):
             return "0"
+
+    def arith_taint(self, text, st):
+        for m in ARITH_ASSIGN.finditer(text):
+            name = next(g for g in m.groups() if g)
+            st.setv(name, (OPAQUE,))
 
     def arith_int(self, text, st, depth=0):
         if depth > 4:
@@ -452,11 +465,15 @@ class Expander:
 
         def getter(name):
             v = self.scalar_vals(name, st)
-            if not v or v[0] == "":
+            if not v:
                 return 0
+            if len(v) > 1 and len(set(v)) > 1:
+                raise ArithUnknown("multi")
             t = v[0]
-            if OPAQUE in t:
+            if t == "":
                 return 0
+            if OPAQUE in t:
+                raise ArithUnknown("opaque")
             try:
                 return Arith.num(t.strip())
             except ValueError:
@@ -469,13 +486,15 @@ class Expander:
 
     def scalar_vals(self, name, st):
         if name == "0":
-            return (st.arg0,)
-        if name == "BASH_COMMAND" and name in st.v:
-            return st.v[name]
+            return ("bash", OPAQUE) if st.arg0 is None else (st.arg0,)
+        if name == "BASH_COMMAND":
+            return st.v["BASH_COMMAND"] if name in st.v else ("",)
         if name == "-":
             return ("hB", "hBx", "himBH")
-        if name in CONSTS:
-            return (CONSTS[name],)
+        if name in VOLATILE:
+            return (OPAQUE,)
+        if name in UNSET_32:
+            return st.v[name] if name in st.v else ("", OPAQUE)
         if name == "#":
             return (str(len(st.pos)),)
         if name == "?":
@@ -492,6 +511,8 @@ class Expander:
         if name in ("@", "*"):
             return list(st.pos)
         a = st.arr.get(name)
+        if a is None and name in VOLATILE_ARRAYS:
+            return [OPAQUE]
         if a is None:
             v = st.get(name)
             return [v[0]] if v is not None else []
@@ -521,7 +542,7 @@ class Expander:
                         m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?", ref)
                         if m:
                             outs.extend(self.lookup(m.group(1), None, m.group(2), st))
-                        elif ref in CONSTS or ref.isdigit() or ref in ("#", "?", "@", "*"):
+                        elif ref in VOLATILE or ref in UNSET_32 or ref.isdigit() or ref in ("#", "?", "@", "*"):
                             outs.extend(self.lookup(ref, None, None, st))
                         else:
                             outs.append(("s", "", False))
@@ -539,6 +560,8 @@ class Expander:
                     return [("s", OPAQUE, True)]
                 try:
                     key = str(self.arith_int(text, st))
+                except ArithUnknown:
+                    return [("s", OPAQUE, True)]
                 except (ValueError, RecursionError, ZeroDivisionError, OverflowError):
                     key = "0"
             a = st.arr.get(name)
@@ -550,6 +573,8 @@ class Expander:
                 if key in a:
                     return [("s", a[key], True)]
                 return [("s", "", False)]
+            if name in VOLATILE_ARRAYS:
+                return [("s", OPAQUE, True)]
             if key == "0":
                 v = self.scalar_vals(name, st)
                 if v is not None:
@@ -560,6 +585,8 @@ class Expander:
         v = self.scalar_vals(name, st)
         if v is None:
             return [("s", "", False)]
+        if name in UNSET_32 and name not in st.v:
+            return [("s", "", False), ("s", OPAQUE, True)]
         return [("s", x, True) for x in v]
 
     def var_chunks(self, p, st):
@@ -572,7 +599,7 @@ class Expander:
         if pre == "#":
             res = []
             for kind, data, isset in vals:
-                res.append(("s", str(len(data)), True))
+                res.append(("s", OPAQUE if kind == "s" and OPAQUE in data else str(len(data)), True))
             vals = res
         if op is not None:
             out = []

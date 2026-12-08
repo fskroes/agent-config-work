@@ -8,6 +8,10 @@ MAXFIELDS = 2000
 DEFAULT_IFS = " \t\n"
 
 
+class ArithUnknown(ValueError):
+    pass
+
+
 class Abort(Exception):
     pass
 

@@ -842,16 +842,8 @@ def util(name, args, stdin, ip, st):
     if name in ("which", "type"):
         files = [a for a in args if not a.startswith("-")]
         return "".join("/usr/bin/%s\n" % f for f in files)
-    if name == "date":
-        return "1767225600\n"
-    if name in ("whoami", "logname"):
-        return "user\n"
-    if name == "id":
-        return "501\n"
-    if name == "hostname":
-        return "host\n"
-    if name == "uname":
-        return "Darwin\n"
+    if name in ("date", "whoami", "logname", "id", "hostname", "uname"):
+        return OPAQUE
     if name == "mktemp":
         return ip.mktemp(args)
     if name in JQ_LIKE:

@@ -6,7 +6,7 @@ import time
 
 from shellbuiltin import Builtins, BUILTINS, WRAPPERS, SHELLS
 from shellcall import Call, MAX_ALTS, MAX_OUT, cat, union
-from shellexpand import (OPAQUE, MAXALT, Abort, Budget, ExitShell, Inp, LoopCtl, ReturnFn, St, glob_match, has_glob,
+from shellexpand import (OPAQUE, MAXALT, Abort, ArithUnknown, Budget, ExitShell, Inp, LoopCtl, ReturnFn, St, glob_match, has_glob,
                          norm_path)
 from shellparse import Deadline, ParseError, decl_tilde, parse
 from shellrules import Rules, resolve_git
@@ -129,6 +129,7 @@ class Interp(Expander, Builtins):
             st.v[k] = (v,)
             st.exp.add(k)
         st.v["PWD"] = (st.cwd,)
+        st.arg0 = None
         return st
 
     def tick(self, n=1):
@@ -506,10 +507,14 @@ class Interp(Expander, Builtins):
         vals = []
         for t in texts:
             if OPAQUE in t:
+                self.arith_taint(t, st)
                 vals.append(None)
                 continue
             try:
                 vals.append(self.arith_int(t, st))
+            except ArithUnknown:
+                self.arith_taint(t, st)
+                vals.append(None)
             except (ValueError, RecursionError, OverflowError, ZeroDivisionError):
                 vals.append(None)
         st.status = None if None in vals or len(set(vals)) > 1 else (vals[0] != 0)
@@ -1092,8 +1097,7 @@ class Interp(Expander, Builtins):
             r = self.ctx.query([name] + list(rest), st.cwd) if hasattr(self.ctx, "query") else None
             if r is not None:
                 return [r]
-            if name == "git" and self.lists_paths(rest, st):
-                return [OPAQUE]
+            return [OPAQUE]
         return [""]
 
     def lists_paths(self, rest, st):
