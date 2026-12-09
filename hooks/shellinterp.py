@@ -7,12 +7,21 @@ INTERPRETER = lazyre.compile(r"(?:python[0-9.]*|pypy[0-9]*|perl[0-9.]*|ruby[0-9.
 HEADS = frozenset(("git", "gh", "rm", "rsync", "cp", "mv", "ssh", "scp", "kubectl", "security", "wrangler", "sudo", "fly",
                    "flyctl", "vercel", "swift", "xcodebuild", "make", "gmake", "doas", "sh", "bash", "zsh", "dash", "ksh"))
 EVAL_FLAGS = ("-c", "-e", "-E", "-r", "--eval", "--print", "--command")
+DEFAULT_FAMILY = (EVAL_FLAGS, None, (), ())
+NODE_FAMILY = (("-e", "--eval", "-p", "--print"), None, ("-r", "--require", "--import", "--loader", "--experimental-loader", "-C",
+                                                        "--conditions"), ())
+PYTHON_FAMILY = (("-c",), r"-[IsSBEOdqRuvbx]*c", ("-W", "-X"), ("-m",))
+FAMILIES = {"python": PYTHON_FAMILY, "pypy": PYTHON_FAMILY, "node": NODE_FAMILY, "nodejs": NODE_FAMILY, "bun": NODE_FAMILY,
+            "deno": NODE_FAMILY, "perl": (("-e", "-E"), r"-[lanpwsutvT0-9]*[eE]", ("-I",), ()),
+            "ruby": (("-e",), r"-[lanpwsvdSy0-9]*e", ("-I", "-r", "-C", "-E"), ()), "php": (("-r",), None, ("-d", "-c"), ()),
+            "lua": (("-e",), None, ("-l",), ())}
 LITERAL = lazyre.compile(r'"""(?:[^\\]|\\.)*?"""|\'\'\'(?:[^\\]|\\.)*?\'\'\'|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|`(?:[^`\\]|\\.)*`',
                          re.S)
 WORD_LIST = lazyre.compile(r"(?:\bqw|%w)\s*([(\[{<|/!])([^)\]}>|/!]*)[)\]}>|/!]")
-SPAWN = lazyre.compile(r"(?:\b(?:system|popen|exec[a-z]*|spawn[a-z]*|run|call|check_output|check_call|Popen|shell_exec|passthru|"
-                       r"proc_open|getoutput|getstatusoutput|Open3|capture[23]e?|child_process|subprocess|command|Command|"
-                       r"qx|fork|execFile|execSync|shell)\b|shell\s+script)[^;]{0,160}$", re.S)
+SPAWN_WORDS = (r"(?:\b(?:system|popen|exec[a-z]*|spawn[a-z]*|run|call|check_output|check_call|Popen|shell_exec|passthru|"
+               r"proc_open|getoutput|getstatusoutput|Open3|capture[23]e?|child_process|subprocess|command|Command|"
+               r"qx|fork|execFile|execSync|shell)\b|shell\s+script)")
+SPAWN_ANY = lazyre.compile(SPAWN_WORDS)
 ARGV_GAP = lazyre.compile(r"[\s,\[(]*(?:[A-Za-z_][A-Za-z0-9_.]*\s*[:=]>?\s*)?\Z")
 PERCENT_X = lazyre.compile(r"%x\s*([(\[{<|/!])([^)\]}>|/!]*)[)\]}>|/!]")
 CONCAT = lazyre.compile(r"(?<=[\w \t./-])(['\"])[ \t]*[+.][ \t]*\1(?=[\w \t./-])")
@@ -60,6 +69,29 @@ def runner_offset(name, rest):
 def package_bin(word):
     at = word.rfind("@")
     return word[:at] if at > 0 else word
+
+
+def runner_calls(name, rest):
+    base = os.path.basename(name)
+    spec = RUNNERS.get(base)
+    if spec is None or base not in ("npm", "npx", "pnpm", "pnpx", "yarn"):
+        return []
+    i = 0
+    if spec:
+        while i < len(rest) and rest[i].startswith("-"):
+            i += 1
+        if i >= len(rest) or rest[i] not in spec:
+            return []
+        i += 1
+    out = []
+    while i < len(rest) and rest[i] != "--" and rest[i].startswith("-"):
+        a = rest[i]
+        if a in ("-c", "--call") and i + 1 < len(rest):
+            out.append(rest[i + 1])
+        elif a.startswith("--call="):
+            out.append(a[7:])
+        i += 2 if a in RUNNER_VALUE_FLAGS else 1
+    return out
 
 
 def parallel_commands(rest):
@@ -143,16 +175,16 @@ def commands(script):
     for m in PERCENT_X.finditer(script):
         if head_of(m.group(2)) in HEADS:
             out.append(m.group(2))
+    spawns = bool(SPAWN_ANY.search(script))
     for m in WORD_LIST.finditer(script):
         words = m.group(2).split()
-        if words and os.path.basename(words[0]) in HEADS and len(words) > 1 and SPAWN.search(script[max(0, m.start() - 200):m.start()]):
+        if words and os.path.basename(words[0]) in HEADS and len(words) > 1 and spawns:
             out.append(" ".join(shquote(w) for w in words))
     for i, (text, start, end, tick) in enumerate(lits):
         head = head_of(text)
         if head not in HEADS:
             continue
-        before = script[max(0, start - 200):start]
-        if not (tick or SPAWN.search(before)):
+        if not (tick or spawns):
             continue
         if " " in text.strip() or "\n" in text.strip():
             out.append(text)
@@ -177,22 +209,30 @@ def script_texts(name, args, stdin, read):
     base = os.path.basename(name)
     if not INTERPRETER.match(base):
         return []
-    texts, positional, i = [], [], 0
+    evals, grouped, values, stops = FAMILIES.get(re.match(r"[a-zA-Z]+", base).group(0).lower(), DEFAULT_FAMILY)
+    texts, positional, i, stopped = [], [], 0, False
     while i < len(args):
         a = args[i]
-        if a in EVAL_FLAGS or (a.startswith("-") and not a.startswith("--") and len(a) > 2 and a[-1] in "ceE" and a[1] != "I"):
+        if a in evals or (grouped and len(a) > 2 and re.fullmatch(grouped, a)):
             if i + 1 < len(args):
                 texts.append(args[i + 1])
                 i += 1
+        elif a in stops:
+            stopped = True
+            break
+        elif a in values:
+            i += 1
         elif a.startswith(("--eval=", "--print=", "--command=")):
             texts.append(a.split("=", 1)[1])
         elif a == "-":
             positional.append(a)
         elif not a.startswith("-"):
+            if base.startswith("deno") and a == "eval" and i + 1 < len(args):
+                texts.append(args[i + 1])
             positional.append(a)
             break
         i += 1
-    if not texts:
+    if not texts and not stopped:
         if positional and positional[0] != "-":
             body = read(positional[0])
             if body:

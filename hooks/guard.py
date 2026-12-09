@@ -75,8 +75,10 @@ Rules (each one names the CLAUDE.md section it enforces):
                     goes in the commit message and a rule becomes a check   ("Scope", "Tests and evals")
   sudo              Bash that runs sudo, also behind env, command, xargs, bash -c and eval -> ask: Fernando
                     runs it                                                   ("After every task")
-  guard-tamper      an Edit, Write or Bash that changes the installed guard files or the hook
-                    registration (guard.json) -> ask: the source changes in the repo   ("Safety")
+  guard-tamper      an Edit, Write or Bash that changes the installed guard files, the hook registration
+                    (guard.json) or the Copilot settings that turn hooks off (settings.json, config.json,
+                    disableAllHooks), also through an interpreter script, curl -o, tar, chmod or find
+                    -> ask: the source changes in the repo   ("Safety")
   base64            Bash that prints base64 text: base64 or openssl base64 as the last stage of a pipeline,
                     or piped only into head, tail, cat, tr, fold, cut or a grep that prints lines, also in a
                     heredoc a shell runs; with no decode flag, no output redirect and no -o/-out/--output
@@ -177,7 +179,10 @@ UNBOUNDED_MSG = ("unbounded-test: run heavy tests and builds through the memory 
                  "Two parallel runs without the cap can use all the memory of the machine."
                  )
 SECRET_REF = lazyre.compile(r"claude-secret|\bSECRET_KEYCHAIN\b|\bdump-keychain\b")
-GUARD_OWN = lazyre.compile(r"(?:^|/)(?:\.copilot/hooks|\.local/share/agent-config-work/rendered[^/]*/hooks)(?:/|$)")
+GUARD_OWN = lazyre.compile(r"(?:^|/)(?:\.copilot/hooks(?:/|$)|\.copilot/(?:settings|config)\.json$|"
+                           r"\.local/share/agent-config-work/rendered[^/]*/hooks(?:/|$))")
+HOOK_KILL = lazyre.compile(r"disableAllHooks|allowManagedHooksOnly|strictPluginOnlyCustomization", re.I)
+REPO_SETTINGS = lazyre.compile(r"(?:^|/)(?:\.github/copilot|\.claude)/settings(?:\.local)?\.json$")
 SECRET_MSG = ("secret-read: the claude-secret Keychain items hold values Fernando typed on a phone; they must never reach the "
               "transcript. Use: python3 ~/.claude/scripts/secret.py run NAME -- <command> (NAME becomes an env var, "
               "output is redacted), or secret.py list for the names. To get a new one: secret.py ask NAME --why '...'")
@@ -396,6 +401,15 @@ def check_home_child(path, p, copilot=False):
                               "then edit through the path it prints.")
     except Exception:
         return None
+
+
+def check_hook_kill(ti, path):
+    if not path or not REPO_SETTINGS.search(os.path.abspath(os.path.expanduser(path))):
+        return None
+    text = "\n".join(str(ti.get(k) or "") for k in ("content", "file_text", "new_string", "new_str", "text", "patch", "input"))
+    if HOOK_KILL.search(text):
+        return decide("ask", "guard-tamper: this setting turns off hooks, the guard included. Confirm with Fernando.")
+    return None
 
 
 def check_edit(path, cwd=None):
@@ -2439,7 +2453,7 @@ def main(argv=None):
             cwd = p.get("cwd") if (copilot or antigravity) else None
             hit = next(((q, d) for q, d in ((q, check_edit(q, cwd) or check_home_child(q, p, copilot)) for q in paths)
                         if d), None)
-            r = hit and hit[1]
+            r = (hit and hit[1]) or check_hook_kill(ti, path)
             if not r and path:
                 before = existing_text(path, cwd)
                 full = dict(ti, file_path=resolve(path, cwd))

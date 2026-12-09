@@ -9,7 +9,7 @@ from shellcall import Call, MAX_ALTS, MAX_OUT, cat, union
 from shellexpand import (OPAQUE, MAXALT, Abort, ArithUnknown, Budget, ExitShell, ExpandError, Inp, LoopCtl, ReturnFn, St, glob_match, has_glob,
                          norm_path)
 from shellparse import Deadline, ParseError, clock, decl_tilde, parse
-from shellrules import GUARD_MUTATORS, STUBS, Rules, resolve_git
+from shellrules import STUBS, Rules, resolve_git
 from shellutils import INERT_OUT, util
 from shellword import Expander, dedupe, reduce_values, shquote
 
@@ -968,24 +968,33 @@ class Interp(Expander, Builtins):
 
         return call
 
-    def exec_named(self, name, rest, revs, penv, st, inp, depth, assigns=None, skip=0, invoked=None):
-        if name in GUARD_MUTATORS and name not in STUBS:
-            self.rules.tamper(name, rest, st.cwd)
-        if shellinterp.INTERPRETER.match(name):
-            self.run_interpreter(name, rest, st, inp)
-        elif name in ("make", "gmake"):
+    def vet_command(self, name, rest, st, inp, penv):
+        base = posixpath.basename(name)
+        interp = shellinterp.INTERPRETER.match(base)
+        passive = ((base in BUILTINS and base != "tee") or (base in WRAPPERS and base != "find") or base in SHELLS or interp
+                   or base in shellinterp.RUNNERS or base in ("make", "gmake", "parallel"))
+        if not passive or (interp and base.startswith(("perl", "ruby"))):
+            self.rules.tamper(base, rest, st.cwd)
+        if interp:
+            self.run_interpreter(base, rest, st, inp)
+        elif base in ("make", "gmake"):
             self.run_makefile(rest, st, penv)
-        elif name == "parallel":
+        elif base == "parallel":
             for line in shellinterp.parallel_commands(rest):
                 self.run_inner(line, st, penv)
         else:
-            k = shellinterp.runner_offset(name, rest)
+            for text in shellinterp.runner_calls(base, rest):
+                self.run_inner(text, st, penv)
+            k = shellinterp.runner_offset(base, rest)
             if k is not None and k < len(rest):
                 inner = [shellinterp.package_bin(rest[k])] + list(rest[k + 1:])
                 self.run_inner(" ".join(shquote(w) for w in inner), st, penv)
-        for dest in output_operands(name, rest)[:6]:
+        for dest in output_operands(base, rest)[:6]:
             if dest and OPAQUE not in dest:
                 self.write_file(dest, OPAQUE, False, st)
+
+    def exec_named(self, name, rest, revs, penv, st, inp, depth, assigns=None, skip=0, invoked=None):
+        self.vet_command(name, rest, st, inp, penv)
         b = BUILTINS.get(name)
         if b is not None:
             return getattr(self, b)(rest, revs, penv, st, inp, depth)
@@ -1044,6 +1053,7 @@ class Interp(Expander, Builtins):
         for script in shellinterp.script_texts(name, rest, text, read):
             if OPAQUE in script:
                 continue
+            self.rules.script_tamper(script, st.cwd)
             for cmd in shellinterp.commands(script):
                 try:
                     self.run_script(cmd, self.child_state(st, None), None)
@@ -1199,6 +1209,7 @@ class Interp(Expander, Builtins):
             return self.run_files(alts, rest, penv, st, inp)
         if base in BUILTINS or base in WRAPPERS or base in SHELLS or base in STUBS or base in INERT_OUT:
             return self.exec_named(base, rest, revs, penv, st, inp, depth + 1, None, 0, name)
+        self.vet_command(base, rest, st, inp, penv)
         text = inp.text[inp.pos:] if inp is not None else None
         res = self.emulate(base, rest, text, st, penv)
         if res is not None:

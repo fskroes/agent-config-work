@@ -46,8 +46,27 @@ GIT_NOARG = frozenset(("-p", "--paginate", "-P", "--no-pager", "--no-replace-obj
                        "--icase-pathspecs", "--no-lazy-fetch"))
 GIT_LONGARG = ("--git-dir", "--work-tree", "--namespace", "--super-prefix")
 LOOSE_SELF_MERGE = lazyre.compile(r"self.?merge", re.I)
-GUARD_OWN = lazyre.compile(r"(?:^|/)(?:\.copilot/hooks|\.local/share/agent-config-work/rendered[^/]*/hooks)(?:/|$)")
-GUARD_MUTATORS = frozenset(("rm", "mv", "cp", "ln", "rsync", "tee", "truncate", "install", "shred", "unlink", "dd"))
+GUARD_OWN = lazyre.compile(r"(?:^|/)(?:\.copilot/hooks(?:/|$)|\.copilot/(?:settings|config)\.json$|"
+                           r"\.local/share/agent-config-work/rendered[^/]*/hooks(?:/|$))")
+HOOK_KILL = lazyre.compile(r"disableAllHooks|allowManagedHooksOnly|strictPluginOnlyCustomization", re.I)
+REPO_SETTINGS = lazyre.compile(r"(?:^|/)(?:\.github/copilot|\.claude)/settings(?:\.local)?\.json$")
+GUARD_READERS = frozenset(("cat", "head", "tail", "less", "more", "bat", "grep", "egrep", "fgrep", "rg", "ag", "ls", "stat",
+                           "file", "wc", "diff", "cmp", "shasum", "md5", "md5sum", "sha1sum", "sha256sum", "cksum", "strings",
+                           "xxd", "hexdump", "od", "nl", "tree", "du", "readlink", "realpath", "basename", "dirname", "test",
+                           "[", "[[", "echo", "printf", "cd", "pushd", "popd", "jq", "awk", "gawk", "sort", "uniq", "cut",
+                           "open", "code", "plutil", "pwd", "which", "type", "command", "true", "false", ":", "export", "set",
+                           "unset", "read", "source", ".", "shellcheck", "ruff", "flake8", "mypy", "pylint"))
+GUARD_DEST_LAST = frozenset(("cp", "rsync", "scp", "install", "ln", "ditto"))
+GUARD_GIT_WRITERS = frozenset(("checkout", "restore", "reset", "clean", "rm", "mv", "apply", "am", "stash", "switch", "revert",
+                               "cherry-pick", "merge", "rebase", "pull"))
+GUARD_TEXT = lazyre.compile(
+    r"['\"][^'\"\s]*(?:\.copilot|agent-config-work/rendered[^/'\"\s]*)/hooks[^'\"\s]*['\"]|"
+    r"['\"]\.copilot['\"][\s,)+/]*['\"]?hooks|['\"]guard(?:_main)?\.(?:py|json)['\"]", re.I)
+GUARD_SETTINGS_TEXT = lazyre.compile(r"\.copilot['\"/ ,)\]+.-]*(?:settings|config)|settings\.json|config\.json", re.I)
+GUARD_WRITE = lazyre.compile(r"write|unlink|rename|remove|rmtree|chmod|chown|chflags|symlink|truncate|shutil|copy|move|replace|"
+                             r"\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+]|\$\^I|\bsed\b|\btee\b|\bmv\b|\bcp\b|\brm\b|\bdd\b|>|"
+                             r"disableAllHooks", re.I)
+GUARD_FIND_WRITES = frozenset(("-delete", "-fprint", "-fprint0", "-fprintf", "-fls"))
 SELF_MERGE = lazyre.compile(r"(?:agent|claude)\.self.?merge", re.I)
 CONFIG_FILE = lazyre.compile(r"(?:^|/)(?:\.gitconfig|config|gitconfig|\.git/config)$")
 MERGE_API = lazyre.compile(r"pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|enqueuePullRequest|enablePullRequestAutoMerge")
@@ -265,7 +284,8 @@ def resolve_git(argv, env, aliases, depth=0):
 
 
 RUNNER_CFG = lazyre.compile(
-    r"(?:core\.(?:pager|editor|sshcommand|fsmonitor|askpass)|sequence\.editor|diff\.external|gpg\.(?:[^.]+\.)?program|"
+    r"(?:core\.(?:pager|editor|sshcommand|fsmonitor|askpass|gitproxy|alternaterefscommand)|sequence\.editor|diff\.external|"
+    r"interactive\.difffilter|gpg\.(?:[^.]+\.)?program|"
     r"(?:difftool|mergetool)\.[^=]*\.cmd|merge\.[^=]*\.driver|filter\.[^=]*\.(?:clean|smudge|process)|"
     r"diff\.[^=]*\.(?:textconv|command)|pager\.[^=]*|uploadpack\.packobjectshook|web\.browser|browser\.[^=]*\.cmd|"
     r"credential\.(?:[^=]*\.)?helper|remote\.[^=]*\.(?:uploadpack|receivepack))$")
@@ -421,7 +441,7 @@ class Rules:
             self.hit("text-rule", r[0], r[1])
 
     def note_write(self, path, content):
-        if GUARD_OWN.search(flat_path(path)):
+        if GUARD_OWN.search(flat_path(path)) or (REPO_SETTINGS.search(flat_path(path)) and HOOK_KILL.search(content)):
             self.hit("guard-tamper", "ask", "this writes to the guard's own hook files")
         if CONFIG_FILE.search(path) and LOOSE_SELF_MERGE.search(content):
             self.hit("self-merge-config", "deny", "a config file now holds selfMerge")
@@ -461,8 +481,6 @@ class Rules:
             heavy = self.ctx.heavy([name] + argv)
             if heavy:
                 self.hit("unbounded-test", "deny", "%s does not go through capped_run.py" % heavy)
-        if name in GUARD_MUTATORS:
-            self.tamper(name, argv, call.cwd)
         if name in ("rm", "rsync", "cp", "mv"):
             self.empty_var_path(name, call)
         elif name == "security":
@@ -487,11 +505,38 @@ class Rules:
                 self.hit("production-confirm", "ask", "vercel --prod")
 
     def tamper(self, name, argv, cwd):
-        for a in argv:
-            a = a[3:] if a.startswith("of=") else a
+        if name in GUARD_READERS:
+            return
+        ops = [a[3:] if a.startswith("of=") else a for a in argv]
+        if name == "git":
+            if not any(a in GUARD_GIT_WRITERS for a in ops if not a.startswith("-")):
+                return
+        elif name == "find":
+            if not (GUARD_FIND_WRITES.intersection(ops) or any(
+                    a in ("-exec", "-execdir", "-ok", "-okdir") and (i + 1 >= len(ops) or os.path.basename(ops[i + 1]) not in GUARD_READERS)
+                    for i, a in enumerate(ops))):
+                return
+        elif name in ("sed", "gsed"):
+            if not any(a == "--in-place" or a.startswith("--in-place=") or (a[:1] == "-" and a[1:2] != "-" and "i" in a) for a in ops):
+                return
+        elif name.startswith(("perl", "ruby")):
+            if not any(a[:1] == "-" and a[1:2] != "-" and re.match(r"-[lanpwsutvT0-9]*i", a) for a in ops):
+                return
+        if name in GUARD_DEST_LAST:
+            targets = [a.split("=", 1)[1] if a.startswith("--target-directory=") else ops[i + 1]
+                       for i, a in enumerate(ops) if a.startswith("--target-directory=") or (a in ("-t", "--target-directory") and i + 1 < len(ops))]
+            targets = targets or [a for a in ops if a and not a.startswith("-")][-1:]
+        else:
+            targets = [a.split("=", 1)[1] if a.startswith("-") and "=" in a else a for a in ops]
+        for a in targets:
             if a and not a.startswith("-") and GUARD_OWN.search(flat_path(posixpath.join(cwd or "/", a))):
                 self.hit("guard-tamper", "ask", "%s changes the guard's own hook files" % name)
                 return
+
+    def script_tamper(self, script, cwd):
+        in_guard = bool(GUARD_OWN.search(flat_path(cwd or "/")))
+        if ((in_guard or GUARD_TEXT.search(script)) and GUARD_WRITE.search(script)) or (GUARD_SETTINGS_TEXT.search(script) and HOOK_KILL.search(script)):
+            self.hit("guard-tamper", "ask", "a script writes to the guard's own hook files")
 
     def ev_derived(self, a, n):
         return any(a == k or n == k or a.startswith(k + "/") or n.startswith(k + "/") for k in self.evpaths)
