@@ -175,7 +175,7 @@ When repo docs and code disagree on a convention, follow the code and report the
 
 - Every behavior change ships its test; non-behavioral small changes need no new test.
 - Every feature ships with a test suite AND an eval suite in the same commit. Every bug fix ships with a regression test AND an eval that would have caught the bug in the same diff.
-- Every failure gets skillified same day and logged via `bash ~/.claude/scripts/log-change.sh '<item>' '<change>' '<metric>'` (in an agent-config worktree, add the row to your diff). Use the strongest fix that holds it, in order: repo code/types, a check in the repo (lint, test, `repo_check.py`), `verify-<app>`, a `guard.py` rule, a skill, prose last. `prose-budget.tsv` refuses a new prose rule that does not replace or cut another one.
+- Fix recurring failures with the strongest check: repo code/types, a check in the repo (lint, test, `repo_check.py`), a `guard.py` rule, a skill, prose last.
 - Heavy test and build runs go through `python3 ~/.claude/scripts/capped_run.py -- <command>` (`guard.py` rule `unbounded-test`; pass `--mem-gb N` and state why if more memory is needed).
 - Two test lanes: **Gate tests** (deterministic, local, free, <2s, pre-commit) and **Periodic evals** (paid LLM calls, slower, pass threshold, before ship and nightly).
 
@@ -211,7 +211,7 @@ The protocol lives in the `large-task` skill. Invoke `/large-task` right after a
 
 At the end of every task, report one of:
 
-- **DONE**: Complete, verified with evidence, required tests/evals in diff, skillify logged if applicable.
+- **DONE**: Complete, verified with evidence, required tests/evals in diff.
 - **DONE_WITH_CONCERNS**: Complete with known issues (list severity and follow-up).
 - **BLOCKED**: Cannot proceed (state blocker and what was tried).
 - **NEEDS_CONTEXT**: Missing required input (state exactly what).
@@ -274,13 +274,11 @@ These rules replace the parts of the text above that do not fit this machine.
   - Skill tool: Copilot loads a skill when its description matches. Name the skill in your prompt if it does not load. You can also read its `SKILL.md` file.
   - `context: fork`: not available. Start a fresh sub-agent with only the skill text and the arguments. If you cannot, say that the critic is not cold.
   - `claude -p` and `codex` calls: do not run them. They do not exist here.
-- These scripts of the text above are not installed here: `triage.py`, `secret.py`, `self-merge.sh`, `log-change.sh`. Do the step by hand instead.
+- These scripts of the text above are not installed here: `triage.py`, `secret.py`, `self-merge.sh`. Do the step by hand instead.
   - `triage.py`: print the triage block as reply text. The guard accepts that.
   - `secret.py`: never ask for a secret in the chat. Use the secret request of your harness (in T3 Code, the `request_secret` tool), or ask the user to put it in an environment variable you name. Never read the Keychain.
   - `self-merge.sh`: no self-merge exists here. Open the PR and the user merges it.
-  - `log-change.sh`: write the skillify note in the report.
 - Skip `~/.claude/agent-metrics/critic_log.py`. It is not installed here. Write the critic round count in your report.
-- `~/.claude/agent-metrics/changes.md` does not exist here. Write a skillify note in your report instead, with its date.
 - The rule "LLM access: local Claude Code, not the API" does not apply here. Follow the project's own rule for LLM calls. If the project has none, ask Fernando before you add an LLM call.
 - The guard is `~/.copilot/hooks/guard.py`. Copilot runs it before each Bash, Edit and Write call. If it denies a call, fix the cause. Do not work around it. It holds the `triage`, `subagent-wait` and `fresh-session` rules here too: print the triage block as reply text (not only in a tool call) before the first file edit.
 - `read_bash` runs no hook, so the guard cannot see it. In a sub-agent, keep each `read_bash` delay at 270 s or less, as the `subagent-wait` rule asks.

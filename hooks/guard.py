@@ -2369,16 +2369,161 @@ def for_antigravity(r):
     return {"decision": out["permissionDecision"], "reason": reason}
 
 
+STALE_SHA_RE = re.compile(r"\+([0-9a-f]{7,40})\b", re.I)
+
+
+def read_state_line(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s:
+                    return s
+    except OSError:
+        return None
+    return None
+
+
+def find_config_clone(home, profile, state_dir):
+    candidates = []
+    env_repo = os.environ.get("AGENT_CONFIG_REPO")
+    if env_repo:
+        candidates.append(os.path.expanduser(env_repo))
+    saved = read_state_line(os.path.join(state_dir, "repo-path"))
+    if saved:
+        candidates.append(saved)
+    if profile == "personal":
+        link_path = os.path.join(home, ".claude", "CLAUDE.md")
+        if os.path.exists(link_path):
+            candidates.append(os.path.dirname(os.path.realpath(link_path)))
+        candidates.extend([os.path.join(home, "agent-config"), os.path.join(home, "dev", "agent-config")])
+    else:
+        candidates.extend([os.path.join(home, "agent-config-work"), os.path.join(home, "dev", "agent-config-work")])
+    for c in candidates:
+        if c and os.path.isdir(c):
+            top = git(c, "rev-parse", "--show-toplevel")
+            if top:
+                return top
+    return None
+
+
+def fetch_cached_remote_sha(state_dir, clone_dir):
+    cache_path = os.path.join(state_dir, "remote-check.json")
+    now = time.time()
+    ttl = int(os.environ.get("AGENT_CONFIG_REMOTE_TTL", "28800"))
+    fail_ttl = min(ttl, int(os.environ.get("AGENT_CONFIG_REMOTE_FAIL_TTL", "900")))
+    timeout_sec = float(os.environ.get("AGENT_CONFIG_REMOTE_TIMEOUT", "1"))
+    try:
+        with open(cache_path, encoding="utf-8") as f:
+            doc = json.load(f)
+        if isinstance(doc, dict) and isinstance(doc.get("checked_at"), (int, float)):
+            age = now - float(doc["checked_at"])
+            limit = ttl if doc.get("ok") else fail_ttl
+            if 0 <= age < limit:
+                sha = doc.get("remote_sha")
+                return sha.lower() if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha, re.I) else None
+    except (OSError, ValueError):
+        pass
+    remote_url = os.environ.get("AGENT_CONFIG_REMOTE") or None
+    has_remote = bool(remote_url) or bool(clone_dir and git(clone_dir, "remote", "get-url", "origin"))
+    if not has_remote:
+        return None
+    ssh_timeout = max(1, int(timeout_sec))
+    git_env = dict(os.environ)
+    git_env.update({
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "true",
+        "GIT_SSH_COMMAND": f"ssh -o BatchMode=yes -o ConnectTimeout={ssh_timeout}",
+    })
+    cmd = ["git", "ls-remote", remote_url, "refs/heads/main"] if remote_url else ["git", "-C", clone_dir, "ls-remote", "origin", "refs/heads/main"]
+    remote_full = None
+    remote_ok = False
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, env=git_env)
+        if r.returncode == 0 and r.stdout.strip():
+            first = r.stdout.strip().splitlines()[0].split()
+            if first and re.fullmatch(r"[0-9a-f]{40}", first[0], re.I):
+                remote_full = first[0].lower()
+                remote_ok = True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        tmp = f"{cache_path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"checked_at": int(now), "remote_sha": remote_full, "ok": remote_ok}, f)
+            f.write("\n")
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+    return remote_full
+
+
+def maybe_warn_stale_config(p, copilot):
+    if p.get("agent_id") or os.environ.get("GUARD_NO_STALE_CHECK") == "1":
+        return None
+    try:
+        home = os.path.expanduser("~")
+        marker = read_state_line(os.path.join(home, ".copilot", ".agent-config-profile"))
+        profile = "work" if (copilot or marker == "work") else "personal"
+        repo_name = "agent-config-work" if profile == "work" else "agent-config"
+        state_dir = os.path.join(home, ".local", "state", repo_name)
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        day_file = os.path.join(state_dir, "stale-notice-day")
+        if read_state_line(day_file) == today:
+            return None
+        clone_dir = find_config_clone(home, profile, state_dir)
+        installed_raw = read_state_line(os.path.join(state_dir, "installed-version"))
+        if not installed_raw and not clone_dir:
+            return None
+        stale_msg = None
+        if not installed_raw:
+            stale_msg = f"STALE: {repo_name} not installed -> run git pull --ff-only && ./install.sh"
+        else:
+            m = STALE_SHA_RE.search(installed_raw)
+            installed_sha = m.group(1).lower() if m else None
+            head_raw = git(clone_dir, "rev-parse", "HEAD") if clone_dir else None
+            head_full = head_raw.lower() if head_raw and re.fullmatch(r"[0-9a-f]{40}", head_raw, re.I) else None
+            remote_full = fetch_cached_remote_sha(state_dir, clone_dir)
+            installed_behind = bool(head_full and not (installed_sha and head_full.startswith(installed_sha)))
+            remote_behind = False
+            if remote_full:
+                if head_full:
+                    if head_full != remote_full and git(clone_dir, "merge-base", "--is-ancestor", remote_full, head_full) is None:
+                        remote_behind = True
+                elif not (installed_sha and remote_full.startswith(installed_sha)):
+                    remote_behind = True
+            inst_disp = installed_sha[:7] if installed_sha else installed_raw
+            if installed_behind and remote_behind:
+                stale_msg = f"STALE: {repo_name} installed {inst_disp}, clone {head_full[:7]}, origin/main {remote_full[:7]} -> run git pull --ff-only && ./install.sh"
+            elif installed_behind:
+                stale_msg = f"STALE: {repo_name} installed {inst_disp}, clone {head_full[:7]} -> run git pull --ff-only && ./install.sh"
+            elif remote_behind:
+                stale_msg = f"STALE: {repo_name} installed {inst_disp}, origin/main {remote_full[:7]} -> run git pull --ff-only && ./install.sh"
+        if not stale_msg:
+            return None
+        os.makedirs(state_dir, exist_ok=True)
+        tmp = f"{day_file}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(today + "\n")
+        os.replace(tmp, day_file)
+        return f"[guard] stale_config: {stale_msg}"
+    except Exception:
+        return None
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     copilot = argv[:2] == ["--format", "copilot"] or argv[:1] == ["--format=copilot"]
     antigravity = argv[:2] == ["--format", "antigravity"] or argv[:1] == ["--format=antigravity"]
+    stale_notice = None
     try:
         p = json.load(sys.stdin)
         if copilot:
             p = copilot_payload(p)
         elif antigravity:
             p = antigravity_payload(p)
+        stale_notice = maybe_warn_stale_config(p, copilot)
         tool, ti = p.get("tool_name", ""), p.get("tool_input") or {}
         if copilot:
             tool = COPILOT_TOOLS.get(tool.lower(), tool)
@@ -2427,9 +2572,21 @@ def main(argv=None):
         agent = "copilot" if copilot else ("antigravity" if antigravity else "claude")
         log_decision(r, tool, where, agent)
     if antigravity:
+        if stale_notice:
+            print(stale_notice, file=sys.stderr)
         print(json.dumps(for_antigravity(r)))
-    elif r:
-        print(json.dumps(for_copilot(r) if copilot else r))
+    elif copilot:
+        if stale_notice:
+            print(stale_notice, file=sys.stderr)
+        if r:
+            print(json.dumps(for_copilot(r)))
+    else:
+        if r and stale_notice:
+            print(json.dumps(dict(r, systemMessage=stale_notice)))
+        elif r:
+            print(json.dumps(r))
+        elif stale_notice:
+            print(json.dumps({"systemMessage": stale_notice}))
     return 0
 
 

@@ -52,8 +52,10 @@ flowchart LR
 | Rules (`copilot-instructions.md`) | How to work: triage each task by size, one worktree and one branch per session, tests with each change, a cold critic pass on larger work, a PR at the end. |
 | Guard hook (`hooks/`) | Runs before each Bash, Edit and Write call. Refuses an edit in the shared checkout, a plain push to `main`, a force push without lease, `--no-verify`, staging a secret file and a new code comment. Asks before `git reset --hard`, `git clean -f` and `rm -rf`. |
 | Worktree scripts (`scripts/worktree-*.sh`) | Give each agent session its own git worktree and branch, so parallel sessions never edit the same files. |
+| Status check (`scripts/agent-config-status.sh`) | Compare installed version, local clone HEAD, and `origin/main` in one line. |
 | Commit hooks (`scripts/repo_check.py`, `scripts/repo-hooks.sh`) | The same commit rules for every agent and every person, in each repo under `~/dev`. |
 | Skills (`skills/`) | `large-task`, `critic`, `verify-examples`, `background-job`, `show-me`, `reframe`. |
+| Version stamp (`VERSION`) | Auto-generated release date, content hash, and source commit SHA for this export. |
 | Settings (`work-settings.json`) | Sub-agent models and effort, merged into `~/.copilot/settings.json`. |
 
 ## Where the files go
@@ -64,6 +66,7 @@ flowchart LR
 | `skills/<name>/` | `~/.copilot/skills/<name>/` |
 | `hooks/` | `~/.copilot/hooks/` |
 | `scripts/` | `~/.claude/scripts/` |
+| `VERSION` | stamped into `~/.local/state/agent-config-work/installed-version` and the `copilot-instructions.md` header |
 | `work-settings.json` | keys merged into `~/.copilot/settings.json` |
 
 Each install renders a fresh copy with your name in it, then moves one link to it. A file the install replaces goes to `~/agent-config-work-backup-<timestamp>/`.
