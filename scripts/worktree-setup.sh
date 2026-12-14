@@ -3,10 +3,11 @@ set -u
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf %s "${BASH_SOURCE[0]}")")/agent-config.sh" \
   || { echo "STOP: agent-config.sh is missing next to this script, run install.sh again"; exit 1; }
 SLUG=${1:-}
+split_branch_type || exit 1
 case "$SLUG" in
-  ''|*[!a-z0-9-]*|-*|*-|*-*-*-*) echo "STOP: usage: worktree-setup.sh <slug> [base] (lowercase letters, digits, dashes, three words at most)"; exit 1 ;;
+  ''|*[!a-z0-9-]*|-*|*-|*-*-*-*) echo "STOP: usage: worktree-setup.sh [type/]<slug> [base] (lowercase letters, digits, dashes, three words at most)"; exit 1 ;;
 esac
-[ $# -le 2 ] || { echo "STOP: usage: worktree-setup.sh <slug> [base]"; exit 1; }
+[ $# -le 2 ] || { echo "STOP: usage: worktree-setup.sh [type/]<slug> [base]"; exit 1; }
 
 git fetch -q origin 2>/dev/null
 git remote set-head -a origin >/dev/null 2>&1
@@ -15,10 +16,11 @@ BASE=$(resolve_base "$BASE_ARG") || { echo "$BASE"; exit 1; }
 unused_base() { [ -z "$BASE_ARG" ] || echo "NOTE: $1 exists, base $BASE_ARG not used" >&2; }
 
 if [ "$(agent_cfg mode)" = solo ]; then
-  [ "$(git branch --show-current)" = "$SLUG" ] && { unused_base "$SLUG"; echo "SOLO $SLUG"; exit 0; }
+  NAME=${BRANCH_TYPE:+$BRANCH_TYPE/}$SLUG
+  [ "$(git branch --show-current)" = "$NAME" ] && { unused_base "$NAME"; echo "SOLO $NAME"; exit 0; }
   git status --porcelain | grep -q . && { echo "STOP: commit or stash first"; exit 1; }
-  git switch -qc "$SLUG" "$BASE" || exit 1
-  echo "SOLO $SLUG"; exit 0
+  git switch -qc "$NAME" "$BASE" || exit 1
+  echo "SOLO $NAME"; exit 0
 fi
 
 SID=${CLAUDE_CODE_SESSION_ID:-${COPILOT_AGENT_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}}
@@ -59,7 +61,7 @@ OWNER=$(agent_cfg branchPrefix)
 [ -n "$OWNER" ] || { echo "STOP: git config agent.branchPrefix YOUR_HANDLE"; exit 1; }
 git config agent.branchPrefix "$OWNER"
 
-BRANCH="$OWNER/$SLUG-$SID"
+BRANCH="${BRANCH_TYPE:-$OWNER}/$SLUG-$SID"
 if registered "$WT"; then
   unused_base "$BRANCH"; echo "re-attaching to existing worktree"
 elif git show-ref -q --verify "refs/heads/$BRANCH"; then

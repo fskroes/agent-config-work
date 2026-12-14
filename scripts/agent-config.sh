@@ -42,3 +42,19 @@ resolve_base() {
   done
   echo "STOP: cannot find a base branch"; return 1
 }
+
+split_branch_type() {
+  BRANCH_TYPE=
+  case "$SLUG" in
+    */*)
+      BRANCH_TYPE=${SLUG%%/*}; SLUG=${SLUG#*/}
+      local list t types=()
+      list=$(agent_cfg branchTypes)
+      read -ra types <<<"$list"
+      for t in ${types[@]+"${types[@]}"}; do
+        [ "$t" = "$BRANCH_TYPE" ] && return 0
+      done
+      echo "STOP: branch type '$BRANCH_TYPE' is not in git config agent.branchTypes ($list)"
+      return 1 ;;
+  esac
+}

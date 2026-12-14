@@ -1998,6 +1998,8 @@ def copilot_line_has_triage(line):
     data = d.get("data") if isinstance(d, dict) else None
     if not isinstance(data, dict) or d.get("agentId"):
         return False
+    if d.get("type") == "assistant.message" and not visible(data) and has_narration(data):
+        return True
     text = data.get("content") if d.get("type") == "assistant.message" else data.get("summaryContent")
     return isinstance(text, str) and is_triage(text)
 
@@ -2038,16 +2040,17 @@ def transcript_has_triage(path, lo=0):
             return start, stop, isinstance(blocks, list) and any(
                 isinstance(b, dict) and b.get("type") == "text" and is_triage(b.get("text") or "") for b in blocks)
 
-        pos = lo
-        while (i := m.find(b"Size:", pos, split)) >= 0:
-            _, pos, found = hit(i)
-            if found:
-                return True, size
-        end = size
-        while (i := m.rfind(b"Size:", split, end)) >= 0:
-            end, _, found = hit(i)
-            if found:
-                return True, size
+        for needle in (b"Size:", b'"content":""'):
+            pos = lo
+            while (i := m.find(needle, pos, split)) >= 0:
+                _, pos, found = hit(i)
+                if found:
+                    return True, size
+            end = size
+            while (i := m.rfind(needle, split, end)) >= 0:
+                end, _, found = hit(i)
+                if found:
+                    return True, size
         return False, size
 
 

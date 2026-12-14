@@ -81,12 +81,12 @@ Nothing lands on `main` directly. Parallel sessions in one repo need separate wo
 
 **`git config agent.mode solo` turns the worktree off:** branch where you stand, merge it yourself, no PR. `team` is the default. Solo means one session at a time in this repo; set `team` before you start a second one.
 
-The git config keys of this setup are named `agent.<key>` (`agent.mode`, `agent.branchPrefix`, `agent.selfMerge`, ...): Claude Code, Copilot CLI and Codex all read them. The old name `claude.<key>` still works where `agent.<key>` is not set. Scripts write only `agent.<key>`.
+The git config keys of this setup are named `agent.<key>` (`agent.mode`, `agent.branchPrefix`, `agent.branchTypes`, `agent.selfMerge`, ...): Claude Code, Copilot CLI and Codex all read them. The old name `claude.<key>` still works where `agent.<key>` is not set. Scripts write only `agent.<key>`.
 
-**Setup, once per session, before the first write**, from the shared checkout. `<slug>`: lowercase, dash separated, three words at most.
+**Setup, once per session, before the first write**, from the shared checkout. `<slug>`: lowercase, dash separated, three words at most. Where `git config agent.branchTypes` lists types (`feature fix`), prefix the slug with one: `fix/<slug>` for a bug fix, else `feature/<slug>`. It replaces `agent.branchPrefix` in the branch name; an unlisted type gives `STOP:`.
 
 ```bash
-bash ~/.claude/scripts/worktree-setup.sh <slug> [base]
+bash ~/.claude/scripts/worktree-setup.sh [type/]<slug> [base]
 ```
 
 It prints `SOLO <branch>`, `WORKTREE <path>`, or `STOP:` with the reason. Then call `EnterWorktree` with that `path` (this section authorizes that tool); outside Claude Code, `cd` there. A resumed session re-attaches; a new task in it needs `worktree-next.sh`. Inside, run one plain Bash command per call: the harness refuses what it cannot prove stays in the worktree.
@@ -98,14 +98,14 @@ bash ~/.claude/scripts/worktree-bootstrap.sh   # .env, node_modules, submodules
 # then the project's own install/build step, e.g. uv sync / bundle install / scripts/setup.sh
 ```
 
-It copies `.env` from the shared checkout (the copy is per-worktree; the VALUES inside are not). It links the shared `node_modules` only while that install is current for this worktree: the same `package-lock.json`, installed after it. Otherwise it runs `npm ci` in the worktree. A link to a stale install fails tests on a missing package. It also runs `git submodule update`, because worktrees do not inherit submodules.
+It copies `.env` from the shared checkout (the copy is per-worktree; the VALUES inside are not), links a current shared `node_modules` or runs `npm ci`, and runs `git submodule update`, because worktrees do not inherit submodules.
 
 Never commit these files. Before the first run, fork the single-writer handles (db name, port, container names) with `${CLAUDE_CODE_SESSION_ID:0:8}`; drop them when the task ends.
 
 **Next task in a large session: a new session.** Above 150k tokens of context, stop at the End line and tell Fernando the next task starts in a new session (rule `fresh-session`). Under 150k, a second task is a new branch in the same worktree, never a second worktree; in `solo` mode, a new branch is the whole ritual:
 
 ```bash
-bash ~/.claude/scripts/worktree-next.sh <slug> [base]
+bash ~/.claude/scripts/worktree-next.sh [type/]<slug> [base]
 ```
 
 **The guard, before the first write of every task, and after any compaction.** `WRONG TREE` means stop: do not edit, commit or switch the branch there. Files already changed there: `git stash -u`, run setup, `git stash pop` inside the worktree.
@@ -269,7 +269,7 @@ These rules replace the parts of the text above that do not fit this machine.
   - Agent tool, `subagent_type`, `model`: use Copilot's sub-agent tool (`task`). If it does not fit, do the work yourself in order.
   - Never use `/delegate` or the `&` prefix as a sub-agent. They send the work to the cloud coding agent, which commits your changes to a new branch and opens a pull request.
   - `isolation: "worktree"`: no flag exists here. Run `git worktree add` yourself for each parallel builder.
-  - EnterWorktree: run `bash ~/.claude/scripts/worktree-setup.sh <slug> [base]` from the shared checkout, then `cd` into the `WORKTREE` path it prints. ExitWorktree: `cd` back. Use one plain command per call.
+  - EnterWorktree: run `bash ~/.claude/scripts/worktree-setup.sh [type/]<slug> [base]` from the shared checkout, then `cd` into the `WORKTREE` path it prints. ExitWorktree: `cd` back. Use one plain command per call.
   - Workflow tool: not available. Run the steps one by one.
   - Skill tool: Copilot loads a skill when its description matches. Name the skill in your prompt if it does not load. You can also read its `SKILL.md` file.
   - `context: fork`: not available. Start a fresh sub-agent with only the skill text and the arguments. If you cannot, say that the critic is not cold.
