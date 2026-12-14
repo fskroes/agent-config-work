@@ -47,6 +47,13 @@ Rules (each one names the CLAUDE.md section it enforces):
                     timeout over 270 s (on Copilot: not mode async, initial_wait over 270). Sub-agent requests
                     use the 5 minute prompt cache, so a longer wait makes the next request write the whole
                     context again                                             ("large-task", step 1)
+  task-complete     Copilot only: a main-session task_complete whose message shows no reply text, when the
+                    message holds a narration reasoning block (Copilot hides it like thinking) and the summary is
+                    under 250 characters or points at text "above", or when the summary points at text above and
+                    no reply text was shown since the user's last message. Found in the session's events.jsonl,
+                    polled for up to 3 s (the CLI writes the message after the hook starts). Denied once per
+                    interaction, so the retry always passes; anything it cannot read is allowed
+                    (github/copilot-cli#5664)                                 (copilot/work-overlay.md)
   secret-read       Bash that names a claude-secret Keychain item (service or account) or runs `security
                     dump-keychain`: a secret reaches a command only through `secret.py run`, so its value never
                     enters the transcript                                                   ("Safety")
@@ -94,7 +101,7 @@ Rules (each one names the CLAUDE.md section it enforces):
                     "antigravity"). git config agent.claudeDelegate allow lifts it; Fernando sets that key,
                     never an agent                                            ("Antigravity Harness Notes")
 """
-import collections, glob, importlib.util, json, os, posixpath, re, shlex, subprocess, sys, time
+import base64, collections, glob, importlib.util, json, os, posixpath, re, shlex, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import agent_config
@@ -2116,6 +2123,127 @@ def check_subagent_wait(p, copilot=False):
     return decide("deny", SUBAGENT_WAIT_MSG_COPILOT if copilot else SUBAGENT_WAIT_MSG)
 
 
+TASK_COMPLETE_MIN = 250
+TASK_COMPLETE_TAIL = 1 << 20
+TASK_COMPLETE_WAIT = float(os.environ.get("GUARD_TASK_COMPLETE_WAIT") or 3)
+TASK_COMPLETE_POINTER = re.compile(
+    r"\b(shown|listed|explained|detailed|written|drafted|see|in the (table|list)|reasons? are)\b[^.\n]{0,40}"
+    r"\b(above|below)\b"
+    r"|\babove this line\b"
+    r"|\bin my (last|previous|earlier) (message|reply|response)\b"
+    r"|\bmy (reply|answer|message|response|drafts?) (above|below)\b"
+    r"|\b(drafts?|answers?|table|list|steps|commands?|links?) ((is|are) )?(above|below)\b",
+    re.I)
+TASK_COMPLETE_MSG = ("task-complete: no reply text reached the user's screen before this call, so the user saw none "
+                     "of it, and this summary is short or points at text above. Retry task_complete with every "
+                     "deliverable the user asked for (answers, drafts, links, commands, tables) in full in summary. "
+                     "The user sees the summary. Do not point at text above or at an earlier message.")
+
+
+def copilot_tail(path):
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - TASK_COMPLETE_TAIL))
+        lines = f.read().splitlines()
+    whole = size <= TASK_COMPLETE_TAIL
+    events = []
+    for line in lines if whole else lines[1:]:
+        if b'"assistant.message"' not in line and b'"user.message"' not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        data = e.get("data") if isinstance(e, dict) else None
+        if isinstance(data, dict) and not e.get("agentId") and not data.get("parentToolCallId"):
+            events.append((e.get("type"), e.get("id"), data))
+    return events, whole
+
+
+def tool_args(v):
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except ValueError:
+            return {}
+    return v if isinstance(v, dict) else {}
+
+
+def completion_at(events, call_id, summary):
+    for i in range(len(events) - 1, -1, -1):
+        kind, _, data = events[i]
+        if kind != "assistant.message":
+            continue
+        calls = [r for r in data.get("toolRequests") or () if isinstance(r, dict) and r.get("name") == "task_complete"]
+        if any((r.get("toolCallId") == call_id) if call_id else
+               (tool_args(r.get("arguments")).get("summary") == summary) for r in calls):
+            return i, len(calls)
+    return None, 0
+
+
+def has_narration(data):
+    blocks = data.get("reasoningBlocks")
+    blocks = blocks.get("blocks") if isinstance(blocks, dict) else blocks
+    for b in blocks if isinstance(blocks, list) else ():
+        if not isinstance(b, dict):
+            continue
+        if "narration" in (str(b.get("kind") or ""), str(b.get("type") or "")):
+            return True
+        sig = str(b.get("signature") or "")[:64]
+        try:
+            if b"narration" in base64.b64decode(sig + "=" * (-len(sig) % 4)):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def visible(data):
+    return isinstance(data.get("content"), str) and bool(data["content"].strip())
+
+
+def check_task_complete(p):
+    sid, path = p.get("session_id"), p.get("transcript_path")
+    if p.get("agent_id") or not sid or not path:
+        return None
+    summary = tool_args(p.get("tool_input")).get("summary")
+    summary = summary if isinstance(summary, str) else ""
+    call_id = p.get("tool_use_id") or p.get("toolCallId")
+    deadline = time.monotonic() + TASK_COMPLETE_WAIT
+    while True:
+        try:
+            events, whole = copilot_tail(path)
+        except OSError:
+            return None
+        at, count = completion_at(events, call_id, summary)
+        if at is not None or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    if at is None or count > 1 or visible(events[at][2]):
+        return None
+    start = next((i for i in range(at - 1, -1, -1) if events[i][0] == "user.message"
+                  and not events[i][2].get("isAutopilotContinuation")), None)
+    lo = 0 if start is None else start + 1
+    shown = (start is None and not whole) or any(kind == "assistant.message" and visible(data)
+                                                 for kind, _, data in events[lo:at])
+    short = len(summary.strip()) < TASK_COMPLETE_MIN
+    pointer = bool(TASK_COMPLETE_POINTER.search(summary))
+    narrated = has_narration(events[at][2])
+    if not ((narrated and (short or pointer)) or (pointer and not shown)):
+        return None
+    key = events[at][2].get("interactionId") or (events[start][1] if start is not None else None)
+    if not key:
+        return None
+    marker = triage_marker(sid) + ".task-complete-" + re.sub(r"[^\w.-]", "_", str(key))[:80]
+    try:
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        return None
+    return decide("deny", TASK_COMPLETE_MSG)
+
+
 try:
     FRESH_SESSION_TOKENS = int(os.environ.get("GUARD_FRESH_SESSION_TOKENS") or 150000)
 except ValueError:
@@ -2560,6 +2688,8 @@ def main(argv=None):
             r = check_offload(p) or check_claude_delegate(p, antigravity)
             if not r and tool == "mcp__t3-code__pull_request_create":
                 r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
+        elif copilot and tool == "task_complete":
+            r = check_task_complete(p)
         elif tool == "pull_request_create":
             r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
         else:

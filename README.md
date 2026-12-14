@@ -43,14 +43,14 @@ flowchart LR
 3. A leak check reads the result. It stops the push when a file is not on the allowlist, or when a file names a personal skill, repo or term.
 4. The job commits the export here and pushes.
 5. On the laptop, `./install.sh` copies the files into `~/.copilot` and `~/.claude/scripts`, and puts commit hooks in your repos.
-6. Copilot CLI reads the instructions and the skills. The guard hook runs before each Bash, Edit and Write call.
+6. Copilot CLI reads the instructions and the skills. The guard hook runs before each Bash, Edit, Write and `task_complete` call.
 
 ## What a Copilot session gets
 
 | Part | What it does |
 |---|---|
 | Rules (`copilot-instructions.md`) | How to work: triage each task by size, one worktree and one branch per session, tests with each change, a cold critic pass on larger work, a PR at the end. |
-| Guard hook (`hooks/`) | Runs before each Bash, Edit and Write call. Refuses an edit in the shared checkout, a plain push to `main`, a force push without lease, `--no-verify`, staging a secret file and a new code comment. Asks before `git reset --hard`, `git clean -f` and `rm -rf`. |
+| Guard hook (`hooks/`) | Runs before each Bash, Edit, Write and `task_complete` call. Refuses an edit in the shared checkout, a plain push to `main`, a force push without lease, `--no-verify`, staging a secret file and a new code comment. Refuses once a `task_complete` whose answer never reached the screen, so the agent puts it in the summary. Asks before `git reset --hard`, `git clean -f` and `rm -rf`. |
 | Worktree scripts (`scripts/worktree-*.sh`) | Give each agent session its own git worktree and branch, so parallel sessions never edit the same files. |
 | Status check (`scripts/agent-config-status.sh`) | Compare installed version, local clone HEAD, and `origin/main` in one line. |
 | Commit hooks (`scripts/repo_check.py`, `scripts/repo-hooks.sh`) | The same commit rules for every agent and every person, in each repo under `~/dev`. |
