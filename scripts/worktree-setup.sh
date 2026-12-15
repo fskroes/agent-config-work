@@ -17,7 +17,15 @@ unused_base() { [ -z "$BASE_ARG" ] || echo "NOTE: $1 exists, base $BASE_ARG not 
 
 if [ "$(agent_cfg mode)" = solo ]; then
   NAME=${BRANCH_TYPE:+$BRANCH_TYPE/}$SLUG
-  [ "$(git branch --show-current)" = "$NAME" ] && { unused_base "$NAME"; echo "SOLO $NAME"; exit 0; }
+  HERE=$(git branch --show-current)
+  [ "$HERE" = "$NAME" ] && { unused_base "$NAME"; echo "SOLO $NAME"; exit 0; }
+  DEFAULT=$(resolve_base "")
+  if [ -n "$HERE" ] && [ "$HERE" != "${BASE#origin/}" ] && [ "$HERE" != "${DEFAULT#origin/}" ]; then
+    unused_base "$HERE"
+    echo "NOTE: kept $HERE, the branch checked out here: commit on it, do not rebase, merge or leave it" >&2
+    git status --porcelain | grep -q . && echo "NOTE: $HERE has uncommitted changes from before this session, commit only your own files" >&2
+    echo "SOLO $HERE"; exit 0
+  fi
   git status --porcelain | grep -q . && { echo "STOP: commit or stash first"; exit 1; }
   git switch -qc "$NAME" "$BASE" || exit 1
   echo "SOLO $NAME"; exit 0

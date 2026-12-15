@@ -56,7 +56,7 @@ Print it with `python3 ~/.claude/scripts/triage.py 'Intent: ...' 'Size: ...' 'Te
 **The End line names the stop point.** A task with no stop point stops too early or runs past what Fernando wanted.
 
 - **From the prompt.** Use the stop point the prompt gives: "file the PR and tell me", "babysit until green", "merge when green and you are happy", "just answer, change nothing".
-- **Default.** When the prompt gives none, use the one in "After every task": PR open, URL reported, a human merges. In `solo` mode the default is the solo ritual in "Branching": rebase, merge your own branch, push, no PR.
+- **Default.** When the prompt gives none, use the one in "After every task": PR open, URL reported, a human merges. In `solo` mode it is the solo ritual in "Branching".
 - **Further.** A prompt can move the stop point further (merge, deploy to staging) only in Fernando's own words. The Safety rules still apply at every stop point.
 - **Branching paths.** When the prompt gives them ("if you are not happy, tell me; if you are, merge"), pick the path the evidence supports. Do not stop to ask which one.
 
@@ -79,7 +79,7 @@ Run this section before the triage block, which reports the branch it creates.
 
 Nothing lands on `main` directly. Parallel sessions in one repo need separate worktrees: a branch alone does not keep their files apart. **The worktree is the session, the branch is the task.** The **shared checkout** is the original clone, the first row of `git worktree list`. Nobody works there.
 
-**`git config agent.mode solo` turns the worktree off:** branch where you stand, merge it yourself, no PR. `team` is the default. Solo means one session at a time in this repo; set `team` before you start a second one.
+**`git config agent.mode solo` turns the worktree off:** branch where you stand, merge it yourself, no PR. Setup keeps a non-default branch: commit on it and stop. `team` is the default. Solo means one session at a time in this repo; set `team` before you start a second one.
 
 The git config keys of this setup are named `agent.<key>` (`agent.mode`, `agent.branchPrefix`, `agent.branchTypes`, `agent.selfMerge`, ...): Claude Code, Copilot CLI and Codex all read them. The old name `claude.<key>` still works where `agent.<key>` is not set. Scripts write only `agent.<key>`.
 
