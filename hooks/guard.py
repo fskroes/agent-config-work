@@ -100,6 +100,11 @@ Rules (each one names the CLAUDE.md section it enforces):
                     Antigravity sessions keep subagents on Antigravity (invoke_subagent or providerInstanceId
                     "antigravity"). git config agent.claudeDelegate allow lifts it; Fernando sets that key,
                     never an agent                                            ("Antigravity Harness Notes")
+  symlink-node-modules  npm/pnpm/yarn/bun install, ci, add, remove, update, prune, dedupe or rebuild in a
+                    directory whose node_modules is a symlink (for example from worktree-bootstrap.sh),
+                    unless the same command unlinks or removes node_modules (without a trailing slash) first.
+                    Mutating through the symlink empties or alters the shared checkout's node_modules
+                                                                              ("Branching")
 """
 import base64, collections, glob, importlib.util, json, os, posixpath, re, shlex, subprocess, sys, time
 
@@ -1773,12 +1778,131 @@ def resolve_pr_base(base, env_vars, default_ref_vars, repo):
     return expand_path_vars(base, env_vars)
 
 
+NODE_PKG_MUTATE = {
+    "npm": frozenset({"ci", "clean-install", "ic", "install-clean", "install", "i", "add",
+                      "uninstall", "un", "unlink", "remove", "rm", "r",
+                      "update", "up", "upgrade", "prune", "dedupe", "ddp", "rebuild", "rb"}),
+    "pnpm": frozenset({"install", "i", "add", "remove", "rm", "uninstall", "un",
+                       "update", "up", "prune", "rebuild", "dedupe"}),
+    "yarn": frozenset({"install", "add", "remove", "upgrade", "up"}),
+    "bun": frozenset({"install", "i", "add", "a", "remove", "rm", "update"}),
+}
+NODE_PKG_DIR_FLAGS = {
+    "npm": ("--prefix", "-C"),
+    "pnpm": ("--dir", "-C"),
+    "yarn": ("--cwd",),
+    "bun": ("--cwd",),
+}
+NODE_PKG_SKIP_FLAGS = frozenset({"-g", "--global", "--dry-run", "--package-lock-only", "--lockfile-only",
+                                 "--help", "-h", "--version", "-v"})
+NODE_PKG_VALUE_FLAGS = frozenset({"--prefix", "-C", "--dir", "--cwd", "--loglevel", "--registry", "--cache",
+                                  "--userconfig", "-w", "--workspace", "--filter", "-F", "--config", "--tag"})
+SYMLINK_NM_MSG = ("symlink-node-modules: {nm} is a symlink to {target}. Running `{cmd}` follows the link and "
+                  "mutates or empties the shared checkout's node_modules. Run `unlink {nm}` first, or re-run "
+                  "`bash ~/.claude/scripts/worktree-bootstrap.sh` to install into this worktree.")
+
+
+def node_pkg_mutate_dir(toks):
+    if capped(toks) and "--" in toks:
+        toks = toks[toks.index("--") + 1:]
+    while toks and (os.path.basename(toks[0]) in RUNNERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", toks[0])):
+        runner = os.path.basename(toks[0])
+        toks = toks[1:]
+        while toks and toks[0].startswith("-") and runner in RUNNERS:
+            toks = toks[2:] if toks[0] in RUNNERS[runner] else toks[1:]
+        if runner in ("timeout", "gtimeout") and toks:
+            toks = toks[1:]
+        while runner == "env" and toks and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", toks[0]):
+            toks = toks[1:]
+    if not toks:
+        return None, None
+    head, args = os.path.basename(toks[0]), toks[1:]
+    if head not in NODE_PKG_MUTATE:
+        return None, None
+    dir_flags = NODE_PKG_DIR_FLAGS[head]
+    target_dir, sub, i = None, None, 0
+    while i < len(args):
+        a = args[i]
+        if a in NODE_PKG_SKIP_FLAGS:
+            return None, None
+        matched_dir = False
+        for df in dir_flags:
+            if a == df and i + 1 < len(args):
+                target_dir = args[i + 1]
+                i += 2
+                matched_dir = True
+                break
+            if a.startswith(df + "="):
+                target_dir = a.split("=", 1)[1]
+                i += 1
+                matched_dir = True
+                break
+        if matched_dir:
+            continue
+        if a in NODE_PKG_VALUE_FLAGS and i + 1 < len(args):
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        if sub is None:
+            sub = a
+        i += 1
+    if head == "yarn":
+        if sub == "global":
+            return None, None
+        if sub is None:
+            sub = "install"
+    if sub not in NODE_PKG_MUTATE[head]:
+        return None, None
+    return target_dir, f"{head} {sub}"
+
+
+def record_unlinked_paths(toks, cwd, env_vars, unlinked):
+    if not toks or os.path.basename(toks[0]) not in ("unlink", "rm"):
+        return
+    end_opts = False
+    for a in toks[1:]:
+        if not end_opts and a == "--":
+            end_opts = True
+            continue
+        if not end_opts and a.startswith("-"):
+            continue
+        expanded = expand_path_vars(a, env_vars)
+        if expanded.endswith(("/", "/.")):
+            continue
+        p = os.path.normpath(os.path.join(cwd, os.path.expanduser(expanded)))
+        unlinked.add(p)
+
+
+def check_symlink_node_modules(toks, cwd, env_vars, unlinked):
+    target_dir, label = node_pkg_mutate_dir(toks)
+    if not label:
+        return None
+    if target_dir:
+        expanded = expand_path_vars(target_dir, env_vars)
+        base = os.path.normpath(os.path.join(cwd, os.path.expanduser(expanded)))
+    else:
+        base = cwd
+    nm = os.path.normpath(os.path.join(base, "node_modules"))
+    if nm in unlinked:
+        return None
+    if os.path.islink(nm):
+        try:
+            target = os.readlink(nm)
+        except OSError:
+            target = "another directory"
+        return decide("deny", SYMLINK_NM_MSG.format(nm=nm, target=target, cmd=label))
+    return None
+
+
 def check_bash(cmd, cwd):
     cwd = cwd or os.getcwd()
     states = {}
     adds = []
     env_vars = {}
     default_ref_vars = {}
+    unlinked_paths = set()
     pending_sub = None
     last_sub_var = None
 
@@ -1834,6 +1958,10 @@ def check_bash(cmd, cwd):
                 target = expand_path_vars(toks[1], env_vars)
                 cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(target)))
                 continue
+            record_unlinked_paths(toks, cwd, env_vars, unlinked_paths)
+            r = check_symlink_node_modules(toks, cwd, env_vars, unlinked_paths)
+            if r:
+                return r
             if not capped(toks) and os.path.isfile(CAPPED_RUN_PATH):
                 heavy = heavy_run(toks)
                 if heavy:

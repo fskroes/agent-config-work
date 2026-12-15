@@ -39,6 +39,9 @@ commit-msg stops a message with:
               (Chromium honors only the last one). Without it, stopping Chrome on macOS leaves a
               code_sign_clone copy of Chrome.app in $TMPDIR. Existing launch sites pass.
               Exempt: a line `Chrome-clone: <reason>` in the body of the message.
+  harness-freeze  in the harness repo (agent-config or agent.home), anti_poteto.py reports harness share
+              over the 20% 7-day limit. Product repos are never checked.
+              Exempt: a line `Harness-override: <reason>` in the body of the message.
 pre-commit stops:
   binary      a new staged file that is a compiled output, archive, app bundle or model file, or is over
               5 MB, unless Git LFS tracks it. By extension: .o .a .so .dylib .dll .exe .class .jar .war
@@ -102,6 +105,7 @@ CHECK_RULES = {
     "temp-dir": ("a check in the repo (lint, test", None),
     "chrome-clone": ("a check in the repo (lint, test", None),
     "skill-history": ("a check in the repo (lint, test", None),
+    "harness-freeze": ("a check in the repo (lint, test", "agent-metrics/anti_poteto.py"),
 }
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
@@ -109,6 +113,7 @@ LLM_API_LINE = re.compile(r"^[ \t]*llm-api:[ \t]*\S.*\S", re.I | re.M)
 SUPPRESSION_LINE = re.compile(r"^[ \t]*suppression:[ \t]*\S.*\S", re.I | re.M)
 TEMP_DIR_LINE = re.compile(r"^[ \t]*temp-dir:[ \t]*\S.*\S", re.I | re.M)
 CHROME_CLONE_LINE = re.compile(r"^[ \t]*chrome-clone:[ \t]*\S.*\S", re.I | re.M)
+HARNESS_OVERRIDE_LINE = re.compile(r"^[ \t]*harness-override:[ \t]*\S.*\S", re.I | re.M)
 SCISSORS = re.compile(r"^# -+ >8 -+$", re.M)
 SKILL_FILE = re.compile(r"(?:^|/)skills/[^/]+/SKILL\.md$")
 DATE = r"(?<![\w/.-])\d{4}-\d{2}-\d{2}(?![\w/:-]|\.\w)"
@@ -343,7 +348,7 @@ def commit_msg_problems(change, raw):
     text = clean_message(raw)
     body = text.split("\n", 1)[1] if "\n" in text else ""
     out = message_problems(text)
-    for check in (untested_problem, llm_problem, suppression_problem, temp_dir_problem, chrome_clone_problem):
+    for check in (untested_problem, llm_problem, suppression_problem, temp_dir_problem, chrome_clone_problem, harness_freeze_problem):
         problem = check(change, body)
         if problem:
             out.append(problem)
@@ -772,6 +777,52 @@ def chrome_clone_problem(change, body):
     return (f"chrome-clone: {path}:{n} {why} ('{text}'){more}. "
             "Pass --disable-features=MacAppCodeSignClone (merge into any existing --disable-features flag), "
             "or end the message with 'Chrome-clone: <reason>'.")
+
+
+def anti_poteto_mod():
+    return load("anti_poteto", "agent-metrics/anti_poteto.py")
+
+
+def harness_repo_root(repo):
+    common = (git(repo, "rev-parse", "--git-common-dir") or "").strip()
+    if common:
+        common_abs = os.path.realpath(os.path.join(repo, common))
+        root = os.path.dirname(common_abs)
+        if os.path.basename(root) == "agent-config":
+            return root
+    if (load("agent_config", "hooks/agent_config.py").get("home", repo) or "").strip().lower() in ("true", "1", "yes"):
+        return os.path.realpath(repo)
+    if os.path.isfile(os.path.join(repo, "claude", "agent-metrics", "anti_poteto.py")):
+        return os.path.realpath(repo)
+    return None
+
+
+def harness_freeze_problem(change, body):
+    if not enabled("harness-freeze") or HARNESS_OVERRIDE_LINE.search(body) or squash_pending(change.repo):
+        return None
+    harness_root = harness_repo_root(change.repo)
+    if not harness_root:
+        return None
+    ap = anti_poteto_mod()
+    repos_root = os.environ.get("ANTI_POTETO_REPOS_ROOT") or ap.DEFAULT_REPOS_ROOT
+    default_harness = os.path.join(os.path.expanduser(repos_root), ap.HARNESS_REPO)
+    harness_path = default_harness if os.path.isdir(default_harness) else harness_root
+    now = ap.parse_now(os.environ.get("ANTI_POTETO_NOW"))
+    report = ap.collect_metrics(
+        repos_root=repos_root,
+        weeks=1,
+        harness_repo_path=harness_path,
+        now=now,
+    )
+    if not report["harness_freeze_active"]:
+        return None
+    return (
+        f"harness-freeze: harness share is {report['harness_share_pct']}% "
+        f"(limit {report['max_harness_pct']}%, "
+        f"{report['harness_commits_7d']}/{report['total_commits_7d']} commits "
+        f"in last {report['window_days']}d). Ship product work first, or end the message with "
+        "'Harness-override: <reason>'."
+    )
 
 
 def comment_problems(change):

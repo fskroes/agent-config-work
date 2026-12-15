@@ -1,6 +1,6 @@
 ---
 name: large-task
-description: The full protocol for a task triaged large (fan-out, variant tournament, harsh critic loop, stall rule, evidence), and for a medium task that splits into independent units. Invoke right after the triage block says large, and again after any compaction. Not for small tasks.
+description: Protocol for large tasks (fan-out, tournament, harsh critic loop, stall rule) and split medium tasks. Invoke after triage says large and after compaction. Not for small tasks.
 ---
 
 # Large task protocol

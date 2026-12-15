@@ -1,6 +1,6 @@
 ---
 name: reframe
-description: "Translate a rough feature, UI, or systems description into 5-10 concrete engineering terms (such as optimistic UI, linearizability, coyote time, vacuously true) and rewrite the prompt before building. Use on /reframe, 'what is the technical name for', or before building a vague or judgment-heavy feature."
+description: "Translate a rough feature, UI, or systems prompt into 5-10 engineering terms and rewrite it before building. Use on /reframe, 'what is the technical name for', or vague features."
 ---
 
 # reframe
