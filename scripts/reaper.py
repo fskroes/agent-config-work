@@ -345,7 +345,19 @@ def check_not_open(c):
 
 def check_session_idle(c):
     ids, _ = live_sessions(c.env)
-    return "live claude session %s" % c.name if c.name in ids else None
+    if c.name in ids:
+        return "live claude session %s" % c.name
+    if stat.S_ISDIR(c.st.st_mode):
+        for child_name, _ in list_dir(c.path):
+            if child_name in ids:
+                return "live claude session %s" % child_name
+    return None
+
+
+def check_empty_dir(c):
+    if not stat.S_ISDIR(c.st.st_mode):
+        return "not a directory"
+    return "not empty" if list_dir(c.path) else None
 
 
 def check_session_cwd_idle(c):
@@ -439,7 +451,7 @@ def check_worktree_clean(c):
         code, f = e[:2], e[3:]
         if code[0] in "RC":
             i += 1
-        if code == "??" and f.rstrip("/") in BOOTSTRAP_LINKS and os.path.islink(os.path.join(c.path, f.rstrip("/"))):
+        if code == "??" and os.path.basename(f.rstrip("/")) in BOOTSTRAP_LINKS and os.path.islink(os.path.join(c.path, f.rstrip("/"))):
             continue
         left.append(f)
     if left:
@@ -453,6 +465,7 @@ CHECKS = {
     "session_idle": check_session_idle,
     "session_cwd_idle": check_session_cwd_idle,
     "no_nested_git": check_no_nested_git,
+    "empty_dir": check_empty_dir,
     "worktree_linked": check_worktree_linked,
     "worktree_unlocked": check_worktree_unlocked,
     "worktree_clean": check_worktree_clean,

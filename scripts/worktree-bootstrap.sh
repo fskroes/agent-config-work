@@ -18,32 +18,76 @@ else
 fi
 
 shared_problem() {
-  [ -d "$ROOT/node_modules" ] || { echo "$ROOT has no node_modules"; return; }
-  [ -f "$ROOT/package-lock.json" ] || { echo "$ROOT has no package-lock.json"; return; }
-  cmp -s package-lock.json "$ROOT/package-lock.json" || { echo "package-lock.json differs from $ROOT's"; return; }
-  [ -f "$ROOT/node_modules/.package-lock.json" ] || { echo "the install in $ROOT is unfinished (no node_modules/.package-lock.json)"; return; }
-  [ "$ROOT/package-lock.json" -nt "$ROOT/node_modules/.package-lock.json" ] && { echo "the install in $ROOT is older than its package-lock.json"; return; }
+  local rel="$1" wt_dir sh_dir lock_rel sh_desc
+  if [ "$rel" = "." ]; then
+    wt_dir="."
+    sh_dir="$ROOT"
+    lock_rel="package-lock.json"
+    sh_desc="$ROOT"
+  else
+    wt_dir="$rel"
+    sh_dir="$ROOT/$rel"
+    lock_rel="$rel/package-lock.json"
+    sh_desc="$ROOT/$rel"
+  fi
+  [ -d "$sh_dir/node_modules" ] || { echo "$sh_desc has no node_modules"; return; }
+  [ -f "$sh_dir/package-lock.json" ] || { echo "$sh_desc has no package-lock.json"; return; }
+  cmp -s "$wt_dir/package-lock.json" "$sh_dir/package-lock.json" || { echo "$lock_rel differs from $sh_desc's"; return; }
+  [ -f "$sh_dir/node_modules/.package-lock.json" ] || { echo "the install in $sh_desc is unfinished (no node_modules/.package-lock.json)"; return; }
+  [ "$sh_dir/package-lock.json" -nt "$sh_dir/node_modules/.package-lock.json" ] && { echo "the install in $sh_desc is older than its package-lock.json"; return; }
 }
 
-if [ ! -f package-lock.json ]; then
+bootstrap_node_modules() {
+  local rel="$1" wt_nm sh_nm label sh_desc problem
+  if [ "$rel" = "." ]; then
+    wt_nm="node_modules"
+    sh_nm="$ROOT/node_modules"
+    label="node_modules"
+    sh_desc="$ROOT"
+  else
+    wt_nm="$rel/node_modules"
+    sh_nm="$ROOT/$rel/node_modules"
+    label="$rel/node_modules"
+    sh_desc="$ROOT/$rel"
+  fi
+  problem=$(shared_problem "$rel")
+  if [ -L "$wt_nm" ] && [ -z "$problem" ] && [ "$(readlink "$wt_nm")" = "$sh_nm" ]; then
+    echo "BOOTSTRAP $label: kept (a link to $sh_desc's install, current)"
+  elif [ -d "$wt_nm" ] && [ ! -L "$wt_nm" ]; then
+    echo "BOOTSTRAP $label: kept (an install of this worktree)"
+  elif [ -z "$problem" ]; then
+    [ -L "$wt_nm" ] && rm "$wt_nm"
+    ln -s "$sh_nm" "$wt_nm" || stop "cannot link $sh_nm"
+    echo "BOOTSTRAP $label: linked to $sh_desc's install (same package-lock.json, install current)"
+  else
+    [ -L "$wt_nm" ] && rm "$wt_nm"
+    command -v npm >/dev/null 2>&1 || stop "npm is not on PATH; $problem"
+    echo "BOOTSTRAP $label: installing here with npm ci, because $problem"
+    if [ "$rel" = "." ]; then
+      npm ci >/dev/null || stop "npm ci failed in $TOP"
+    else
+      (cd "$rel" && npm ci >/dev/null) || stop "npm ci failed in $TOP/$rel"
+    fi
+    echo "BOOTSTRAP $label: installed here"
+  fi
+}
+
+lock_dirs=()
+[ -f package-lock.json ] && lock_dirs+=(".")
+for lf in */package-lock.json; do
+  [ -f "$lf" ] || continue
+  d="${lf%/package-lock.json}"
+  [ "$d" = "node_modules" ] && continue
+  [ -L "$d" ] && continue
+  lock_dirs+=("$d")
+done
+
+if [ "${#lock_dirs[@]}" -eq 0 ]; then
   echo "BOOTSTRAP node_modules: skipped (no package-lock.json)"
 else
-  problem=$(shared_problem)
-  if [ -L node_modules ] && [ -z "$problem" ] && [ "$(readlink node_modules)" = "$ROOT/node_modules" ]; then
-    echo "BOOTSTRAP node_modules: kept (a link to $ROOT's install, current)"
-  elif [ -d node_modules ] && [ ! -L node_modules ]; then
-    echo "BOOTSTRAP node_modules: kept (an install of this worktree)"
-  elif [ -z "$problem" ]; then
-    [ -L node_modules ] && rm node_modules
-    ln -s "$ROOT/node_modules" node_modules || stop "cannot link $ROOT/node_modules"
-    echo "BOOTSTRAP node_modules: linked to $ROOT's install (same package-lock.json, install current)"
-  else
-    [ -L node_modules ] && rm node_modules
-    command -v npm >/dev/null 2>&1 || stop "npm is not on PATH; $problem"
-    echo "BOOTSTRAP node_modules: installing here with npm ci, because $problem"
-    npm ci >/dev/null || stop "npm ci failed in $TOP"
-    echo "BOOTSTRAP node_modules: installed here"
-  fi
+  for rel in "${lock_dirs[@]}"; do
+    bootstrap_node_modules "$rel"
+  done
 fi
 
 if [ -f .gitmodules ]; then

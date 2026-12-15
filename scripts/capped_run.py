@@ -36,12 +36,15 @@ cannot be stopped.
 
 The reservations are in a ledger file (capped-run.ledger.json) under a short flock. A run frees its
 share when it ends; a run that died without that (SIGKILL) is found by its pid and start time, its
-tree is stopped, and its share is freed. A reservation is the --mem-gb cap, and a tree over its cap
-is stopped, so the reserved sum is the most the runs can use. Admission is first come, first served:
-a run registers in the ledger with its arrival time, and is admitted only when it fits and no live
-run that arrived earlier is still waiting, so a big run is not overtaken by small ones. A --serial run
-goes through the same queue with the whole budget as its share, so it waits only for the runs ahead
-of it. Every admitted run then holds capped-run.lock (shared; --serial exclusive) for its life.
+tree is stopped, and its share is freed. When --mem-gb is passed explicitly, the reservation equals
+that cap; otherwise the reservation adapts from recent matching command history in capped-runs.jsonl
+(clamp(round(1.5 * p95(peak_gb), 1), 0.5, default_mem_gb) once 3 samples exist, else default_mem_gb)
+while keeping the hard OOM cap at default_mem_gb. Admission uses bounded backfill: a smaller waiting
+run that fits remaining budget may start ahead of an earlier larger waiting run that does not fit, as
+long as no earlier waiting run is --serial or has waited past CAPPED_RUN_STARVE_SECS (default 120 s).
+A --serial run goes through the same queue with the whole budget as its share, so it waits only for
+the runs ahead of it. Every admitted run then holds capped-run.lock (shared; --serial exclusive) for
+its life.
 
 A capped run inside a capped run (a verify script that caps its own `swift test`, started under a
 capped run) does not queue for the budget or the lock. It used to wait for the lock its own outer
@@ -69,11 +72,19 @@ CAPPED_RUN_SERIAL (0), CAPPED_RUN_TIMEOUT (900 s), CAPPED_RUN_WAIT (1800 s), CAP
 and KILL). macOS reads phys_footprint through
 libproc; elsewhere RSS from ps is the fallback.
 """
-import argparse, contextlib, ctypes, ctypes.util, errno, fcntl, glob, json, os, signal, subprocess, sys, time
+import argparse, contextlib, ctypes, ctypes.util, errno, fcntl, glob, json, math, os, shlex, signal, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
 METRICS_DIR = os.path.join(HOME, ".claude", "agent-metrics")
 STOP_GRACE = float(os.environ.get("CAPPED_RUN_GRACE", 5))
+MIN_ADAPTIVE_SAMPLES = 3
+MIN_ADAPTIVE_GB = 0.5
+ADAPTIVE_TAIL_BYTES = 1024 * 1024
+DEFAULT_STARVE_SECS = 120.0
+SKIP_VAL_FLAGS = frozenset((
+    "-w", "--prefix", "-C", "--filter", "--only", "-p", "-k", "--config", "-f", "--file", "--project",
+    "--timeout", "--mem-gb",
+))
 
 
 class RusageV2(ctypes.Structure):
@@ -127,6 +138,19 @@ def zombies(pids):
     return {int(f[0]) for f in (line.split() for line in out.splitlines()) if len(f) == 2 and f[1].startswith("Z")}
 
 
+def proc_info(pids):
+    if not pids:
+        return {}
+    out = subprocess.run(["ps", "-o", "pid=,ppid=,stat=,command=", "-p", ",".join(map(str, pids))],
+                         capture_output=True, text=True).stdout
+    rows = {}
+    for line in out.splitlines():
+        f = line.split(None, 3)
+        if len(f) >= 3 and f[0].isdigit():
+            rows[int(f[0])] = (f[1], f[2], f[3] if len(f) == 4 else "?")
+    return rows
+
+
 def same(pid, start):
     u = usage(pid)
     if u is None:
@@ -135,7 +159,7 @@ def same(pid, start):
         except ProcessLookupError:
             return False
         except PermissionError:
-            return True
+            return False
         return start is None
     return start is None or u[1] == start
 
@@ -221,12 +245,23 @@ def reap_stale(state):
     except (OSError, ValueError):
         return [], []
     procs = {int(p): s for p, s in old.get("procs", {}).items()}
-    left = {p: s for p, s in procs.items() if same(p, s)}
+    live = {p: s for p, s in procs.items() if same(p, s)}
+    z = zombies(list(live))
+    left = {p: s for p, s in live.items() if p not in z}
     survivors = []
     if left:
         print(f"capped_run: stopping {len(left)} process(es) left by an earlier run "
               f"({old.get('cmd', '?')}): {sorted(left)}", file=sys.stderr)
         survivors = stop(left)
+        if survivors:
+            z2 = zombies(survivors)
+            survivors = [p for p in survivors if p not in z2 and same(p, left.get(p))]
+        if survivors:
+            info = proc_info(survivors)
+            for p in survivors:
+                ppid, st, pcmd = info.get(p, ("?", "?", old.get("cmd", "?")))
+                print(f"capped_run: stale survivor pid={p} ppid={ppid} stat={st} "
+                      f"orig_cmd={old.get('cmd', '?')} live_cmd={pcmd}", file=sys.stderr)
     if not survivors:
         try:
             os.remove(state)
@@ -313,7 +348,7 @@ def sweep(state_dir, ledger):
                 owner = json.load(f)
         except (OSError, ValueError):
             continue
-        if owner.get("pid") and same(owner["pid"], owner.get("wstart")):
+        if owner.get("pid") and same(owner["pid"], owner.get("wstart")) and owner["pid"] not in zombies([owner["pid"]]):
             continue
         guard = None
         if not owner.get("pid"):
@@ -340,11 +375,93 @@ def sweep(state_dir, ledger):
     return stale, stuck
 
 
-def admit(state_dir, ledger, gb, budget, end, entry):
+def cmd_key(cmd):
+    if isinstance(cmd, (list, tuple)):
+        tokens = [str(x) for x in cmd]
+    else:
+        try:
+            tokens = shlex.split(str(cmd))
+        except ValueError:
+            tokens = str(cmd).split()
+    i = 0
+    while (i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-")
+           and tokens[i].split("=", 1)[0].replace("_", "").isalnum()):
+        i += 1
+    tokens = tokens[i:]
+    if not tokens:
+        return ""
+    head = os.path.basename(tokens[0])
+    if head in ("sh", "bash", "zsh") and len(tokens) >= 3 and tokens[1] in ("-c", "-lc"):
+        inner = cmd_key(tokens[2])
+        if inner:
+            return inner
+    parts = [head]
+    j = 1
+    while j < len(tokens) and len(parts) < 3:
+        t = tokens[j]
+        if t == "-m" and j + 1 < len(tokens):
+            parts.extend(["-m", tokens[j + 1]])
+            j += 2
+            continue
+        if t == "-c":
+            parts.append("-c")
+            break
+        if t in SKIP_VAL_FLAGS:
+            j += 2
+            continue
+        if t.startswith("-"):
+            j += 1
+            continue
+        parts.append(os.path.basename(t) if "/" in t else t)
+        j += 1
+    return " ".join(parts[:3])
+
+
+def adaptive_mem_gb(log_path, cmd, default_gb):
+    key = cmd_key(cmd)
+    if not log_path or not key or not os.path.isfile(log_path):
+        return default_gb
+    try:
+        size = os.path.getsize(log_path)
+        with open(log_path, "rb") as f:
+            if size > ADAPTIVE_TAIL_BYTES:
+                f.seek(size - ADAPTIVE_TAIL_BYTES)
+                f.readline()
+            raw = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return default_gb
+    peaks = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("reason") not in ("done", "memory", "timeout", "low-system-memory", "signal"):
+            continue
+        peak = rec.get("peak_gb")
+        if not isinstance(peak, (int, float)) or peak < 0:
+            continue
+        if cmd_key(rec.get("cmd", "")) == key:
+            peaks.append(float(peak))
+    if len(peaks) < MIN_ADAPTIVE_SAMPLES:
+        return default_gb
+    peaks.sort()
+    idx = min(len(peaks) - 1, max(0, math.ceil(0.95 * len(peaks)) - 1))
+    est = round(1.5 * peaks[idx], 1)
+    return min(default_gb, max(MIN_ADAPTIVE_GB, est))
+
+
+def admit(state_dir, ledger, gb, budget, end, entry, serial=False, starve_secs=None):
     gb, said, stale, me = min(gb, budget), False, [], str(os.getpid())
+    if starve_secs is None:
+        starve_secs = env_float("CAPPED_RUN_STARVE_SECS", DEFAULT_STARVE_SECS)
     with ledger_lock(ledger):
         held = read_ledger(ledger)
-        held[me] = dict(entry, gb=gb, waiting=True, arrived=time.time())
+        held[me] = dict(entry, gb=gb, serial=bool(serial), waiting=True, arrived=time.time())
         write_json(ledger, held)
     while True:
         with ledger_lock(ledger):
@@ -353,18 +470,26 @@ def admit(state_dir, ledger, gb, budget, end, entry):
             held = read_ledger(ledger)
             mine = held.get(me)
             if mine is None:
-                mine = held[me] = dict(entry, gb=gb, waiting=True, arrived=time.time())
+                mine = held[me] = dict(entry, gb=gb, serial=bool(serial), waiting=True, arrived=time.time())
+            now = time.time()
             used = sum(e["gb"] for e in held.values() if not e.get("waiting"))
-            ahead = [k for k, e in held.items() if e.get("waiting") and k != me
+            ahead = [e for k, e in held.items() if e.get("waiting") and k != me
                      and (e["arrived"], int(k)) < (mine["arrived"], int(me))]
-            if stuck or (not ahead and used + gb <= budget + 1e-9):
+            can_admit = used + gb <= budget + 1e-9
+            if can_admit and ahead:
+                if serial or any(
+                    e.get("serial") or (now - e["arrived"] >= starve_secs) or (used + e["gb"] <= budget + 1e-9)
+                    for e in ahead
+                ):
+                    can_admit = False
+            if stuck or can_admit:
                 if stuck:
                     del held[me]
                 else:
-                    held[me] = dict(mine, waiting=False, since=time.time())
+                    held[me] = dict(mine, waiting=False, since=now)
                 write_json(ledger, held)
                 return ("stuck" if stuck else "ok"), stale, stuck, gb
-            if time.time() >= end:
+            if now >= end:
                 del held[me]
                 write_json(ledger, held)
                 return "timeout", stale, [], gb
@@ -428,9 +553,9 @@ def env_float(name, default):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=USAGE.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mem-gb", type=float, default=env_float("CAPPED_RUN_MEM_GB", 6),
+    ap.add_argument("--mem-gb", type=float, default=None,
                     help="stop the tree when its summed phys_footprint passes this; also the share of "
-                         "the budget this run reserves (default 6)")
+                         "the budget this run reserves (default 6, adaptive reservation when omitted)")
     ap.add_argument("--budget-gb", type=float, default=env_float("CAPPED_RUN_BUDGET_GB", (ram_gb() or 16) * 0.75),
                     help="the most the caps of all running capped runs may add up to (default 0.75 x RAM)")
     ap.add_argument("--serial", action="store_true", default=os.environ.get("CAPPED_RUN_SERIAL", "0") not in ("", "0"),
@@ -463,6 +588,10 @@ def main(argv=None):
         log_line(log, {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "cwd": os.getcwd(), "cmd": shown, "reason": reason,
                        "exit": code, "waited": round(waited, 1), "budget_gb": round(a.budget_gb, 2)})
 
+    default_mem_gb = env_float("CAPPED_RUN_MEM_GB", 6)
+    explicit_mem = a.mem_gb is not None
+    cap_gb = a.mem_gb if explicit_mem else default_mem_gb
+    reserve_gb = a.budget_gb if a.serial else (cap_gb if explicit_mem else adaptive_mem_gb(log, cmd, default_mem_gb))
     started = time.time()
     end = started + a.wait
     entry = {"start": wstart, "cwd": os.getcwd(), "cmd": shown}
@@ -472,8 +601,7 @@ def main(argv=None):
               "tree. No queue; this run's caps still hold.", file=sys.stderr)
         status, stale, stuck, reserved = "inside", [], [], 0
     else:
-        status, stale, stuck, reserved = admit(state_dir, ledger, a.budget_gb if a.serial else a.mem_gb,
-                                               a.budget_gb, end, entry)
+        status, stale, stuck, reserved = admit(state_dir, ledger, reserve_gb, a.budget_gb, end, entry, serial=a.serial)
     if status == "timeout":
         giveup("lock-wait", 75, time.time() - started)
         return 75
@@ -510,7 +638,7 @@ def main(argv=None):
     child = subprocess.Popen(cmd, start_new_session=True,
                              env=dict(os.environ, CAPPED_RUN_HOLDER=str(outer or os.getpid())))
     tree, peak, reason, code = Tree(child.pid), 0, None, None
-    cap = a.mem_gb * 1024 ** 3
+    cap = cap_gb * 1024 ** 3
     while True:
         fp = tree.poll()
         peak = max(peak, fp)
@@ -537,7 +665,7 @@ def main(argv=None):
     procs = tree.alive()
     leftovers = sorted(p for p in procs if p != child.pid)
     if reason == "memory":
-        print(f"capped_run: the tree used {fp / 1024 ** 3:.1f} GB, over the cap of {a.mem_gb:g} GB. Stopping it.",
+        print(f"capped_run: the tree used {fp / 1024 ** 3:.1f} GB, over the cap of {cap_gb:g} GB. Stopping it.",
               file=sys.stderr)
     elif reason == "low-system-memory":
         print(f"capped_run: the machine has {free}% memory free (limit {a.min_free_pct:g}%). Stopping the tree.",
@@ -561,7 +689,7 @@ def main(argv=None):
     print(f"CAPPED_RUN {reason} exit={code} peak_gb={peak / 1024 ** 3:.2f} secs={secs:.0f}", file=sys.stderr)
     log_line(log, {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "cwd": os.getcwd(), "cmd": shown, "reason": reason,
                    "exit": code, "peak_gb": round(peak / 1024 ** 3, 3), "secs": round(secs, 1),
-                   "cap_gb": a.mem_gb, "leftovers": len(leftovers), "survivors": survivors, "stale": stale,
+                   "cap_gb": cap_gb, "leftovers": len(leftovers), "survivors": survivors, "stale": stale,
                    "waited": round(t0 - started, 1), "reserved_gb": round(reserved, 2),
                    "budget_gb": round(a.budget_gb, 2), "serial": a.serial, "inside": outer})
     if outer:
