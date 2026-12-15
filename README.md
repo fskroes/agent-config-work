@@ -69,7 +69,7 @@ flowchart LR
 | `VERSION` | stamped into `~/.local/state/agent-config-work/installed-version` and the `copilot-instructions.md` header |
 | `work-settings.json` | keys merged into `~/.copilot/settings.json` |
 
-Each install renders a fresh copy with your name in it, then moves one link to it. A file the install replaces goes to `~/agent-config-work-backup-<timestamp>/`.
+Each install renders a fresh copy with your name in it, then moves one link to it. A file the install replaces goes to `~/.local/state/agent-config-work/backups/<timestamp>/`; old `~/agent-config-work-backup-*` folders move there too.
 
 ## Install
 

@@ -21,13 +21,13 @@ and moves the link in one step, so a hook that runs during an install never sees
 The links below point into it, never into this folder: a `git pull` changes nothing until
 this script runs again.
 
-Writes only: ~/.local/share/agent-config-work/{rendered,rendered.*,install.lock}, ~/.local/state/agent-config-work/{installed-version,repo-path,name}, ~/.copilot/skills/<each folder in
+Writes only: ~/.local/share/agent-config-work/{rendered,rendered.*,install.lock}, ~/.local/state/agent-config-work/{installed-version,repo-path,name,backups/}, ~/.copilot/skills/<each folder in
 skills/>, ~/.copilot/copilot-instructions.md,
 ~/.copilot/hooks/{guard.json,guard.py,agent_config.py,comment_scan.py}, ~/.claude/scripts/<each file in scripts/>,
 the commit hooks of the repos (see "Repo hooks"), the keys of work-settings.json in ~/.copilot/settings.json, and the marker ~/.copilot/.agent-config-profile
 (`work`: the personal install.sh of agent-config stops on this machine). Idempotent. Anything
-it replaces is moved to ~/agent-config-work-backup-<timestamp>/, except the marker, which is
-never backed up or removed. It never moves anything into this folder.
+it replaces is moved to ~/.local/state/agent-config-work/backups/<timestamp>/, except the marker, which is
+never backed up or removed. Old ~/agent-config-work-backup-* folders are moved there too. It never moves anything into this folder.
 
 Updates: by hand, `git pull --ff-only && ./install.sh` in this folder. Nothing updates by itself.
 The run reuses the saved name. agent-config-work is public, so the clone reads GitHub over HTTPS
@@ -49,8 +49,8 @@ set -euo pipefail
 shopt -s dotglob nullglob
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BACKUP="$HOME/agent-config-work-backup-$(date +%Y%m%d-%H%M%S)"
 STATE="$HOME/.local/state/agent-config-work"
+BACKUP="$STATE/backups/$(date +%Y%m%d-%H%M%S)"
 NAME=""
 REPOS=()
 ORIGINAL_ARGS=("$@")
@@ -132,7 +132,7 @@ link() {
 }
 
 echo "export:  $REPO"
-echo "backups: $BACKUP"
+echo "backups: ~/${BACKUP#"$HOME"/}"
 echo "profile: work (GitHub Copilot CLI only)"
 
 echo "profile marker:"
@@ -359,7 +359,26 @@ else
   echo "  none"
 fi
 
-[[ -d "$BACKUP" ]] || echo "(nothing needed backing up)"
+if [[ -d "$BACKUP" ]]; then
+  echo "backed up $(find "$BACKUP" \( -type f -o -type l \) | wc -l | tr -d ' ') file(s) to ~/${BACKUP#"$HOME"/}"
+else
+  echo "(nothing needed backing up)"
+fi
+ADOPTED=0
+for d in "$HOME"/agent-config-work-backup-*; do
+  [[ -d "$d" && ! -L "$d" ]] || continue
+  dest="$STATE/backups/${d##*/agent-config-work-backup-}"
+  if [[ -e "$dest" ]]; then
+    echo "  WARN    ~/${d##*/} not moved: ~/${dest#"$HOME"/} exists" >&2
+    continue
+  fi
+  mkdir -p "$STATE/backups"
+  mv "$d" "$dest"
+  ADOPTED=$((ADOPTED + 1))
+done
+if ((ADOPTED)); then
+  echo "moved $ADOPTED old backup folder(s) out of ~ into ~/.local/state/agent-config-work/backups/"
+fi
 echo
 echo "Done. Check these by hand on the work laptop (Copilot needs a login):"
 echo "  1. copilot -> /login"
