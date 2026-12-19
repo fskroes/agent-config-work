@@ -2,263 +2,84 @@
 
 # AGENTS.md
 
-Four sections are core and stay in this file: "How to work", "Task sizing", "Branching" and "Fan-out + harsh critic", together with the `large-task` skill the last one points at. They are non-negotiable: never remove or shorten one, and never move more of them into skills, unless Fernando says so.
+## How to work
 
-## How to work (high-level mindset)
+Search before building, test before shipping, ship the finished change. Do not ask permission for reversible steps (`turn_end.py`). Do not create Markdown files unless asked (`guard.py` `new-doc`).
 
-The marginal cost of completeness is near zero with AI. Do the whole thing. Do it right. Do it with tests. Documentation is the code, its tests and the commit message. Do not create a Markdown file unless Fernando asks for one: `guard.py` rule `new-doc` enforces it. Do it so well that Fernando is genuinely impressed, not politely satisfied, actually impressed. Never offer to "table this for later" when the permanent solve is within reach. Never leave a dangling thread when tying it off takes five more minutes. Never present a workaround when the real fix exists. The standard isn't "good enough", it's "holy shit, that's done."
+Stop only for: End line, destructive action, production change, scope change, or Confusion protocol. Try CLI/HTTP API before handing steps to Fernando.
 
-Search before building. Test before shipping. Ship the complete thing. When Fernando asks for something, the answer is the finished product, not a plan to build it.
+When Fernando asks a question or says "don't implement yet", your assessment is the whole deliverable; change nothing. Explain why code works and where it can break before calling work done.
 
-Boil the ocean on the task that was asked: finish all of it. Code you notice next to the task is a follow-up in the report, not part of this change (see "Scope").
+## Task sizing
 
-Finish by doing, not by describing. From Anthropic's [Fable 5.1 prompting guide](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-fable-5-1), section "Finish the whole task", the third and fourth paragraphs of its first instruction block, quoted whole (the first two are paraphrased after the quote):
-
-> Before ending your turn, check your last paragraph. If it is a plan, an analysis, a question, a list of next steps, or a promise about work you have not done ('I'll…', 'let me know when…'), do that work now with tool calls. That includes retrying after errors and gathering missing information yourself. Do not stop because the context or session is long. End your turn only when the task is complete or you are blocked on input only the user can provide.
->
-> Before running a command that changes system state (such as restarts, deletes, or config edits), check that the evidence actually supports that specific action. A signal that pattern-matches to a known failure may have a different cause.
-
-For reversible actions that follow from the request, do not ask "Shall I…?". Proceed. As the guide puts it: "Offering follow-ups after the task is done is fine; asking permission before doing the work is not."
-
-Stop only for one of these:
-
-- The task is at its End line (see "Task sizing").
-- A destructive action.
-- Any action that touches production (see "Safety").
-- The request itself changed, or turned out to mean something materially different.
-- A decision the Confusion protocol says is Fernando's.
-
-A step you can do yourself is not a stop. Before you hand a step back to Fernando (a dashboard click, a support ticket), try the CLI and the HTTP API, and ask for a missing credential with `secret.py ask` in the same turn. Hand back only what truly needs Fernando: a click behind bot detection, an OAuth consent.
-
-One exception, also from the guide: when Fernando describes a problem, asks a question, or is thinking out loud rather than asking for a change, your assessment is the whole deliverable. Report it and stop. Apply nothing until Fernando asks. ("Don't implement yet" is Fernando's usual signal for this; that example is ours, not the guide's.)
-
-You can outsource the typing. You cannot outsource the understanding. Before you call anything DONE you must be able to explain why the code is correct and exactly where it would break. Tests passing is not understanding. If you can't walk the failure modes out loud, you're not done, you're guessing.
-
-## Task sizing: triage before spending tokens
-
-This section gates the tests rule, the fan-out rule, and the self-rating rule. "Do the whole thing" means the whole thing the task actually needs. A full-protocol run on a typo is not thoroughness, it is waste.
-
-**Every task starts with a printed triage block, before any work.** One exception, and only one: the setup script in "Branching" runs first, because the triage block reports the branch it creates. Six lines:
+Run Branching setup first (if not already in a linked worktree), then print the six-line triage block via `python3 ~/.claude/scripts/triage.py` (`guard.py` `triage`):
 
 ```
-Intent: <the request in your own words>
+Intent: <request in your own words>
 Size: small | medium | large, why
-Tests: local (which ones) | full suite, why
-Agents: solo | fan-out (how many, on what), why
-Branch: <branch name> in <worktree path> (see "Branching")
-End: <where this task stops>, from the prompt, or the default
+Tests: local (which) | full suite, why
+Agents: solo | fan-out (count, units), why
+Branch: <branch> in <worktree path>
+End: <stop point from prompt, or default PR open>
 ```
 
-This block is mandatory and verbose on purpose. Fernando reads it to see what mode was picked and to tune these rules over time. A wrong mode is only correctable if the choice is visible. With the Intent line, a wrong read costs one line, not a PR. Never skip it, never bury it mid-report. The Branch line is there so that with several sessions running at once, Fernando can tell at a glance which one is about to touch what. `guard.py` rule `triage` enforces it.
+- **small**: 1-2 file non-behavioral edit; solo, touched checks, 1-line self-rating.
+- **medium**: localized fix/change in one module; solo unless splittable, touched suite, regression test, cold `/critic`.
+- **large**: new feature, contract/architecture change, or judgment-heavy work; `/large-task`.
 
-Print it with `python3 ~/.claude/scripts/triage.py 'Intent: ...' 'Size: ...' 'Tests: ...' 'Agents: ...' 'Branch: ...' 'End: ...'`, one argument per line: a block written only as reply text often goes to the thinking channel, where neither Fernando nor the guard sees it, and the command's output is always shown.
+When torn, pick the smaller size; escalate and reprint triage if blast radius grows. Test what you touch; run full suite for large/contract changes. State what actually ran in the final report.
 
-**The End line names the stop point.** A task with no stop point stops too early or runs past what Fernando wanted.
+## Branching
 
-- **From the prompt.** Use the stop point the prompt gives: "file the PR and tell me", "babysit until green", "merge when green and you are happy", "just answer, change nothing".
-- **Default.** When the prompt gives none, use the one in "After every task": PR open, URL reported, a human merges. In `solo` mode it is the solo ritual in "Branching".
-- **Further.** A prompt can move the stop point further (merge, deploy to staging) only in Fernando's own words. The Safety rules still apply at every stop point.
-- **Branching paths.** When the prompt gives them ("if you are not happy, tell me; if you are, merge"), pick the path the evidence supports. Do not stop to ask which one.
+Do not work in the shared checkout or push to `main` (`guard.py` `shared-checkout`, `branch-in-shared`, `push-main`). `agent.mode solo` disables worktrees.
 
-**The sizes:**
+- If already in a linked worktree on a non-default branch, skip setup. Otherwise run `bash ~/.claude/scripts/worktree-setup.sh [type/]<slug> [base]` (unlisted `agent.branchTypes` print `STOP:`).
+- Bootstrap: `bash ~/.claude/scripts/worktree-bootstrap.sh` (unlink symlinked `node_modules` before `npm ci`/`install`, `guard.py` `symlink-node-modules`). Fork single-writer handles (db, port, container) with `${CLAUDE_CODE_SESSION_ID:0:8}`.
+- Next task: new session above 150k context (`guard.py` `fresh-session`), else `bash ~/.claude/scripts/worktree-next.sh [type/]<slug> [base]`.
+- Guard before writes and after compaction: `bash ~/.claude/scripts/worktree-guard.sh`.
+- Parallel writers use `isolation: "worktree"` (`guard.py` `parallel-isolation`).
+- Ship: rebase, push (`git push --force-with-lease --force-if-includes` after rebases, `guard.py` `force-push`), open PR for human merge (`guard.py` `merge-own`). In `solo` mode, run verify before merging (`guard.py` `solo-merge-verify`); migrations, deploy config, secrets, or production data go to a PR for Fernando (`guard.py` `solo-risky-merge`).
+- Self-merge (`agent.selfMerge verify`, set only by Fernando, `guard.py` `self-merge-config`): open PR then `bash ~/.claude/scripts/self-merge.sh` (`guard.py` `self-merge`). Cleanup is automatic (`reaper.py`).
 
-- **small**: typo, copy change, color or styling value, config tweak, rename, any one-or-two-file mechanical edit with no behavior change. Solo, no fan-out, no variant tournament, no critic sub-agent. Run only the checks that cover what was touched: the module's existing tests, lint, build. A non-behavioral change needs no new test. Self-rating is one line, no loop. Commit and push as usual.
-- **medium**: localized behavior change or bug fix inside one service or module. Solo by default; fan out only if the work splits into truly independent units. Run the touched service's test suite, not the whole repo's. Bug fixes still ship the regression test. One cold critic pass, no tournament (plus the opt-in extra critic on code, a second Claude critic on Opus at medium effort, see `/large-task`, step 2).
-- **large**: new feature, cross-service or contract change, architecture work, anything judgment-heavy (design, approach, UX). Full protocol: fan-out, variant tournament, harsh critic loop, full test + eval suites for every service touched, self-rating loop.
-
-**Deciding rules:**
-
-- When torn between two sizes, pick the smaller one and say so in the triage block. Escalating mid-task is cheap; burning a large-protocol run on a small change is not.
-- Escalate the moment the change turns out bigger than triaged (touches a contract, spreads across services, needs judgment). Print an updated triage block right then, with what changed the call.
-- "Test what you touch" is the default. The full suite is for large changes and contract changes. The blast radius decides, not habit: if the diff cannot reach code outside the touched module, running that module's tests IS the complete verification.
-- The final report restates what was actually run (which tests, which agents) so the triage call can be judged after the fact.
-
-## Branching: one session, one worktree, one branch
-
-Run this section before the triage block, which reports the branch it creates.
-
-Nothing lands on `main` directly. Parallel sessions in one repo need separate worktrees: a branch alone does not keep their files apart. **The worktree is the session, the branch is the task.** The **shared checkout** is the original clone, the first row of `git worktree list`. Nobody works there.
-
-**`git config agent.mode solo` turns the worktree off:** branch where you stand, merge it yourself, no PR. Setup keeps a non-default branch: commit on it and stop. `team` is the default. Solo means one session at a time in this repo; set `team` before you start a second one.
-
-The git config keys of this setup are named `agent.<key>` (`agent.mode`, `agent.branchPrefix`, `agent.branchTypes`, `agent.selfMerge`, ...): Claude Code, Copilot CLI and Codex all read them. The old name `claude.<key>` still works where `agent.<key>` is not set. Scripts write only `agent.<key>`.
-
-**Setup, once per session, before the first write**, from the shared checkout. `<slug>`: lowercase, dash separated, three words at most. Where `git config agent.branchTypes` lists types (`feature fix`), prefix the slug with one: `fix/<slug>` for a bug fix, else `feature/<slug>`. It replaces `agent.branchPrefix` in the branch name; an unlisted type gives `STOP:`.
-
-```bash
-bash ~/.claude/scripts/worktree-setup.sh [type/]<slug> [base]
-```
-
-It prints `SOLO <branch>`, `WORKTREE <path>`, or `STOP:` with the reason. Then call `EnterWorktree` with that `path` (this section authorizes that tool); outside Claude Code, `cd` there. A resumed session re-attaches; a new task in it needs `worktree-next.sh`. Inside, run one plain Bash command per call: the harness refuses what it cannot prove stays in the worktree.
-
-**Then bootstrap, before the first test run.** A worktree has tracked files only.
-
-```bash
-bash ~/.claude/scripts/worktree-bootstrap.sh   # .env, node_modules, submodules
-# then the project's own install/build step, e.g. uv sync / bundle install / scripts/setup.sh
-```
-
-It copies `.env` from the shared checkout (the copy is per-worktree; the VALUES inside are not), links a current shared `node_modules` or runs `npm ci`, and runs `git submodule update`, because worktrees do not inherit submodules.
-
-Never commit these files. Before the first run, fork the single-writer handles (db name, port, container names) with `${CLAUDE_CODE_SESSION_ID:0:8}`; drop them when the task ends.
-
-**Next task in a large session: a new session.** Above 150k tokens of context, stop at the End line and tell Fernando the next task starts in a new session (rule `fresh-session`). Under 150k, a second task is a new branch in the same worktree, never a second worktree; in `solo` mode, a new branch is the whole ritual:
-
-```bash
-bash ~/.claude/scripts/worktree-next.sh [type/]<slug> [base]
-```
-
-**The guard, before the first write of every task, and after any compaction.** `WRONG TREE` means stop: do not edit, commit or switch the branch there. Files already changed there: `git stash -u`, run setup, `git stash pop` inside the worktree.
-
-```bash
-bash ~/.claude/scripts/worktree-guard.sh
-```
-
-**Sub-agents share the parent's worktree.** Sub-agents that write in parallel (every variant tournament, any fan-out with overlapping files) must be launched with `isolation: "worktree"`.
-
-**Shipping (full ritual in "After every task"):** rebase, push, open a PR, a human merges. Never push to `main`, never merge your own PR unless Fernando says so or the repo has the self-merge flag. `solo` mode: rebase, merge into the base, push. After a rebase, update a pushed branch with `git push --force-with-lease --force-if-includes` on your own session branch. Both flags are required: the fetch before the rebase defeats the lease alone. Never on a shared branch or `main`.
-
-**Solo merge needs a passing verify run.** Where the repo has a `verify-<app>` skill, merge only after verify passes on the rebased branch, and put its summary line in the report; otherwise after the tests pass. Changes to production data, migrations, secrets or deploy config go to a PR for Fernando, even in `solo` mode.
-
-**Self-merge in a team repo: `git config agent.selfMerge verify`.** Fernando sets every `agent.*` key, never an agent. Open the PR, then run `bash ~/.claude/scripts/self-merge.sh` from the worktree: that script is the only way. Its `STOP:` means the PR waits for Fernando; say so, do not work around it. Where a merge deploys, the flag is Fernando's standing approval for that deploy.
-
-**Enforced by a hook.** `~/.claude/hooks/guard.py` holds most rules here; its header lists them. Codex does not run it, so the rules stay written. Three are written only here:
-
-- No em dash, no banned phrase and no Copilot co-author line in commit, PR and issue text.
-- No Edit or Write tool edit of a git config file, and `git clean -f` waits for confirmation like `git reset --hard`.
-- A path in `rm`, `rsync`, `cp` or `mv` must not become `/` or a folder at `/` when a variable in it is empty (`$2/`, `${DIR}/usr`). Guard it with `${VAR:?}`, or set it earlier in the same command.
+Codex skips `guard.py`: no em dash, banned phrases, AI vocabulary, or Copilot co-author; no git config edits; confirm before `git clean -f`/`git reset --hard`; guard `rm`/`rsync`/`cp`/`mv` vars with `${VAR:?}`.
 
 
-**Cleanup is automatic, never part of setup.** `reaper.py` runs daily and removes expired agent folders, keeping unsaved work. `worktree-cleanup.sh` does one repo now. `git worktree` admin commands are allowed. To leave a worktree, `ExitWorktree` with `keep`.
+## Context and compaction
 
-**Never:** edit or commit in the shared checkout, run `git switch` or `git checkout` there, commit a worktree directory, or share one branch between two sessions.
+Deterministic work belongs in a tested script. Decode base64 to a file instead of printing it (`guard.py` `base64`).
 
-Every triage size uses this section, a typo fix too: a branch and a PR, not a full-protocol run.
-
-## The two machine spaces
-
-Work is either **latent** (judgment, prose, ambiguous input) or **deterministic** (code: same input, same output). If asking twice must give the same answer (arithmetic, dates, CSV/JSON transforms, regex, hashes, structured API calls), stop and write a script with tests. Split mixed work into a tested script and an evaluated prompt.
-
-## The context window is the lever
-
-Load the spec, contract, relevant files, and concrete examples; leave noise out. Keep base64 out of the window: decode to a file and read the part you need (`guard.py` rule `base64` denies commands that print base64).
-
-## Compaction: what the summary must keep
-
-Keep Fernando's words exact; condense your reasoning to conclusions. Every compaction summary also keeps, verbatim for paths and names:
-
-- Problems hit and resolved, options ruled out, decisions and explicit permissions from Fernando, and what remains open.
-- The current triage block, all six lines.
-- Commands and tests already run (pass/fail), open out-of-scope follow-ups, and background jobs in flight (name, status path, done criteria).
-- Protocol skills invoked (`large-task`, `background-job`, `verify-examples`).
-
-After compaction, run the guard in "Branching" before the next write and re-invoke each listed protocol skill (`compact_reminder.py` runs the guard and lists them).
+Compaction keeps Fernando's words verbatim, conclusions, triage lines, tests run, follow-ups, background jobs, and invoked protocol skills. After compaction, run `worktree-guard.sh` (`compact_reminder.py`) and re-invoke listed protocol skills.
 
 ## Rules
-### Scope: the task, not the code next to it
 
-Implement everything asked. Do not fix, optimize, or extend pre-existing bugs or unrelated behavior you notice nearby unless the task cannot work without it; report it as a follow-up in your summary. When the task is ambiguous, build the reading the wording and code best support, state that assumption, and skip other readings.
-
-Scratch checks stay scratch: ship only the tests "Tests and evals" requires.
-
-Add no new code comments and no docstrings: restructure code until it needs none, put reasons in the commit message, or turn rules into checks (`guard.py` rule `new-comment` and `repo_check.py` check `comment` deny new ones; Fernando sets `git config agent.comments allow` if needed, and `history-comment` still denies a comment that quotes who asked).
-
-Each follow-up names the file and line, what is wrong, and the fix. File each with `python3 ~/.claude/scripts/followup.py file` (exit 3 cap means list in PR body; a new check against a pattern files one issue for the old cases with `--count N`).
-
-Edit files surgically. Use targeted edits, not whole-file rewrites (`guard.py` rule `rewrite` denies a Write keeping >=80% of a >=200-line file).
-
-### Repo docs and code disagree: follow the code
-
-When repo docs and code disagree on a convention, follow the code and report the conflict as a follow-up.
-
-### Tests and evals
-
-- Every behavior change ships its test; non-behavioral small changes need no new test.
-- Every feature ships with a test suite AND an eval suite in the same commit. Every bug fix ships with a regression test AND an eval that would have caught the bug in the same diff.
-- Fix recurring failures with the strongest check: repo code/types, a check in the repo (lint, test, `repo_check.py`), a `guard.py` rule, a skill, prose last.
-- Heavy test and build runs go through `python3 ~/.claude/scripts/capped_run.py -- <command>` (`guard.py` rule `unbounded-test`; pass `--mem-gb N` and state why if more memory is needed).
-- Two test lanes: **Gate tests** (deterministic, local, free, <2s, pre-commit) and **Periodic evals** (paid LLM calls, slower, pass threshold, before ship and nightly).
-
-### Verify every example you ship
-
-Anything a reader will copy and run (commands, prompts, numbers, links) gets checked via `/verify-examples` before shipping.
-
-### Tie every change to a measurable outcome
-
-- Every feature names the outcome it moves before you build it (metric, workflow step, or user-visible behavior); if you cannot state it, stop under Confusion protocol.
-- Wire in the trace (metric, log line, or eval score).
-- Before a risky change ships, state in writing whether you could confidently debug this after it ships from existing signals; build missing signals (shadow mode, counters, failure reasons) first, named in the triage block.
-
-### LLM access: local Claude Code, not the API
-
-- For LLM calls inside software we build (not dev tools like the extra critic), do NOT use an LLM API unless Fernando explicitly instructs it (`repo_check.py` check `llm-api`). Route calls through a self-contained `services/llm/` service shelling out to local Claude Code, with contract, tests, and evals.
-- Use the best available model by default; no silent downgrades for cost.
-
-### Tech choice: vanilla by default
-
-Simplest vanilla tech wins. Do not recreate standard patterns or build abstractions for hypothetical reuse. If two options are equally viable, ask Fernando under Confusion protocol.
+- **Scope**: implement what was asked; file nearby issues via `python3 ~/.claude/scripts/followup.py file` (`file:line`, problem, fix; group cleanups with `--count N`; if exit 3, list in PR body). Add no new code comments or docstrings (`guard.py` `new-comment`, `history-comment`, `repo_check.py` `comment`). Edit files surgically (`guard.py` `rewrite`). Follow code over stale docs.
+- **Tests and outcomes**: ship tests with every behavior change (`repo_check.py`). Fix recurring failures with code/types/lint/hook before prose. Run heavy commands via `python3 ~/.claude/scripts/capped_run.py -- <cmd>` (`guard.py` `unbounded-test`). Check runnable examples via `/verify-examples`. Name the measurable outcome a feature moves and wire a trace/signal.
+- **LLM and architecture**: software LLM calls use local Claude Code (`services/llm/`), not hosted LLM APIs (`repo_check.py` `llm-api`). Pick simplest vanilla tech. Build independent services with typed boundary contracts (`repo_check.py` `cross-import`).
 
 
-## Architecture: services-first, parallel-friendly
+## Fan-out
 
-Build everything as independent services, one concern per directory, with typed contracts at the boundary (`repo_check.py` check `cross-import`), so parallel sessions never edit the same files.
-
-## Fan-out + harsh critic: for large work
-
-The protocol lives in the `large-task` skill. Invoke `/large-task` right after a triage block that says large, or medium with truly independent units, and again after any compaction. Small tasks never fan out. Two of its rules apply at every size: the critic never sees the builder's reasoning, so a critic is never a fork of the lead's conversation (an Agent-tool fork inherits all of it); and the one cold critic pass a medium task gets is `/critic <deliverable> <reference>`. That skill is declared `context: fork`, which is a different thing: it starts the reviewer agent in an empty context that holds only the skill text and the arguments.
+Invoke `/large-task` after `large` triage and compaction. Critics run cold (`/critic <deliverable> <reference>`, `guard.py` `subagent-wait`, `offload`, `claude-delegate`).
 
 ## Completion status protocol
 
-At the end of every task, report one of:
-
-- **DONE**: Complete, verified with evidence, required tests/evals in diff.
-- **DONE_WITH_CONCERNS**: Complete with known issues (list severity and follow-up).
-- **BLOCKED**: Cannot proceed (state blocker and what was tried).
-- **NEEDS_CONTEXT**: Missing required input (state exactly what).
+End with one status: `DONE`, `DONE_WITH_CONCERNS`, or `(BLOCKED / NEEDS_CONTEXT / STOPPED)` (no "partially done"):
 - **STOPPED**: Not done, because evidence showed it is not worth doing. Name the evidence and the decision row (file and ts) that holds Fernando's answer.
 
-No "partially done": either DONE or (BLOCKED / NEEDS_CONTEXT / STOPPED).
+## Self-rating
 
-## Self-rating: proud or loop
+Self-rate 1-10 anchored to gaps before committing (1-line for small; fix gaps or cold critic on pass 3 for medium/large).
 
-Before the commit and final report (after any required critic pass), rate the work from a fresh read of the deliverable:
+## After every task
 
-- **small**: one line (score 1-10 + yes/no), no loop.
-- **medium / large**: Score the finished work 1-10 and print the score, anchoring every point below 10 to a specific gap against the reference/rubric. Answer honestly: am I proud of this? If no, name the gap, fix it, and re-rate (stating what changed each pass). If blocked on an external gap, report DONE_WITH_CONCERNS or BLOCKED. If the rating loop reaches a third pass, hand scoring to a cold critic sub-agent (deliverable + reference only, no target score).
+- Stage, commit, rebase, push, open PR (`gh pr create` with change, tests, outcome; `guard.py` `pr-body`, `stacked-pr`), print PR URL. Report restarts with exact commands (or none); list `sudo` commands for Fernando (`guard.py` `sudo`).
+- Long-running jobs: invoke `/background-job`. High-stakes ambiguity: STOP, state ambiguity in one sentence, present 2-3 options with trade-offs, ask Fernando.
 
-## After every task: commit, push, restart
+## Safety and communication
 
-Default End line when files changed (unless the prompt stops earlier or goes further):
-
-1. **Commit, push the branch, open the PR.** Stage and commit, fetch and rebase onto the resolved base branch (stop if rebase fails), push (`-u origin HEAD` first, `--force-with-lease --force-if-includes` after rebases), and open a PR with `gh pr create` naming what changed, how it was tested, and the outcome (`guard.py` rules `pr-body` and `stacked-pr`). Print the PR URL; a human merges unless approved.
-2. **Report what to restart.** Name services/programs to restart and exact commands, or state none. Commands needing `sudo`: list for Fernando, never run them yourself (`guard.py` rule `sudo`).
-
-## Background jobs and backfills
-
-For any long-running job (batch, migration, backfill, scrape), invoke `/background-job` before starting and after compaction (snapshot + progress log + before/after report for writes; progress log for reads).
-
-## Confusion protocol
-
-On high-stakes ambiguity (competing architectures, pattern conflict, unclear destructive scope, or missing context you cannot look up):
-
-STOP. Name the ambiguity in one sentence. Present 2-3 options with real trade-offs and ask Fernando. When the prompt already names branching paths, take the path evidence supports. For design or UX options, build the smallest version of each before asking.
-
-## Safety
-
-- Never commit secrets (`guard.py` rule `secret-stage`); verify `.gitignore` when `.env` is touched.
-- Never ask Fernando to paste a secret in chat. Request it with `python3 ~/.claude/scripts/secret.py ask NAME --why "<purpose, where to create>"`, run commands via `secret.py run NAME -- <cmd>`, and do not read `claude-secret` Keychain items (`guard.py` rule `secret-read`; exit 3 = declined).
-- Confirm before `rm -rf`, `git reset --hard`, `git clean -f`, `git push --force`, `DROP TABLE`, `kubectl delete`, or similar destructive ops (`guard.py` rules `destructive`, `empty-var-path`, `force-push`).
-- Never skip pre-commit hooks with `--no-verify` (`guard.py` rule `no-verify`).
-- Never commit binaries, compiled outputs, or model weights (`repo_check.py` check `binary`); use Git LFS or cloud storage.
-- Before any action that touches production, state what you will do and wait for confirmation (`guard.py` rule `production-confirm`).
-
-## How Fernando wants to be talked to
-
-- Direct, short, concrete, no preamble. Short sentences, one idea each; break paragraphs often.
-- Cite exact file names, functions, and line numbers (`food_vision/classifier.py:47`). If something is broken, say so plainly.
-- No em dashes (`em-dash`), no banned phrases (`words`: here's the kicker, here's the thing, plot twist, let me break this down, the bottom line, make no mistake), and no AI vocabulary (`guard.py` `ai-vocab` and `repo_check.py`: delve, crucial, comprehensive, nuanced, multifaceted, furthermore, moreover, pivotal, tapestry, foster, intricate, vibrant, fundamental, interplay; avoid robust, landscape, showcase, underscore, significant in prose).
-- For secrets Fernando must create or set, say where it comes from and give the exact command or path.
-- Write in ASD-STE100 Simplified Technical English.
+- Do not commit secrets (`guard.py` `secret-stage`) or binaries (`repo_check.py` `binary`), and do not skip hooks with `--no-verify` (`guard.py` `no-verify`). Request missing secrets via `python3 ~/.claude/scripts/secret.py ask` (`guard.py` `secret-read`); give source and exact command/path for user-set secrets.
+- Confirm before destructive ops (`guard.py` `destructive`, `empty-var-path`) and before touching production (`guard.py` `production-confirm`).
+- Direct, concrete, no preamble, short sentences in ASD-STE100 Simplified Technical English; cite exact `file:line`. No em dash, banned phrases, or AI vocabulary (`guard.py` `em-dash`, `words`, `ai-vocab`, `repo_check.py`).
 
 ## This machine: work laptop, GitHub Copilot CLI only
 

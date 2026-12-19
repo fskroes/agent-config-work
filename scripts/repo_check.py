@@ -97,15 +97,15 @@ MAX_SCAN_BYTES = 2_000_000
 RULES_FILE = "copilot-instructions.md"
 CHECK_RULES = {
     "message": ("No em dash", None),
-    "no-test": ("Every feature ships with a test suite", "agent-metrics/pyramid_metrics.py"),
-    "llm-api": ("LLM access: local Claude Code", "agent-metrics/pyramid_metrics.py"),
-    "binary": ("Never commit binaries", None),
-    "cross-import": ("Build everything as independent services", "agent-metrics/pyramid_metrics.py"),
+    "no-test": ("ship tests with every behavior change", "agent-metrics/pyramid_metrics.py"),
+    "llm-api": ("use local Claude Code (`services/llm/`)", "agent-metrics/pyramid_metrics.py"),
+    "binary": ("binaries (`repo_check.py` `binary`)", None),
+    "cross-import": ("Build independent services with typed boundary contracts", "agent-metrics/pyramid_metrics.py"),
     "suppression": ("Add no new code comments", "hooks/suppression.py"),
-    "temp-dir": ("a check in the repo (lint, test", None),
-    "chrome-clone": ("a check in the repo (lint, test", None),
-    "skill-history": ("a check in the repo (lint, test", None),
-    "harness-freeze": ("a check in the repo (lint, test", "agent-metrics/anti_poteto.py"),
+    "temp-dir": ("repo_check.py", None),
+    "chrome-clone": ("repo_check.py", None),
+    "skill-history": ("repo_check.py", None),
+    "harness-freeze": ("repo_check.py", "agent-metrics/anti_poteto.py"),
 }
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
@@ -918,9 +918,29 @@ def skill_history_problems(change):
             "(claude/agent-metrics/changes.md through log-change.sh, or the repo's own log)."]
 
 
+def doc_lint_problems(change):
+    lint = os.path.join(change.repo, "claude", "scripts", "doc_lint.py")
+    if not os.path.isfile(lint):
+        return []
+    touched = [
+        p for _, p, _, _ in change.files()
+        if p in ("claude/AGENTS.md", "CLAUDE.md", "claude/hooks/guard.py", "claude/agent-metrics/rules.tsv",
+                 "claude/agent-metrics/prose-budget.tsv", "copilot/work-overlay.md")
+        or p.startswith(("claude/skills/", "codex/skills/", "claude/memory/", "claude/skills-attic/"))
+    ]
+    if not touched:
+        return []
+    r = subprocess.run([sys.executable, lint, "--repo", change.repo],
+                       capture_output=True, text=True, timeout=30)
+    if r.returncode == 0:
+        return []
+    lines = [line.strip() for line in r.stderr.splitlines() if line.strip()]
+    return lines[:8] or ["doc-lint: failed"]
+
+
 def pre_commit_problems(change):
     return (binary_problems(change) + cross_import_problems(change) + comment_problems(change)
-            + skill_history_problems(change) + work_export_problems(change))
+            + skill_history_problems(change) + work_export_problems(change) + doc_lint_problems(change))
 
 
 def main(argv=None):

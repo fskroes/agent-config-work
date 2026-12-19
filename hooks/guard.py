@@ -105,6 +105,12 @@ Rules (each one names the CLAUDE.md section it enforces):
                     unless the same command unlinks or removes node_modules (without a trailing slash) first.
                     Mutating through the symlink empties or alters the shared checkout's node_modules
                                                                               ("Branching")
+  solo-risky-merge  git merge or direct push to main/master in a solo repo when commits touch migrations,
+                    deploy config, secrets or production data                 ("Branching")
+  solo-merge-verify git merge into main/master in a solo repo with a verify-<app> skill or agent.verifyCmd
+                    when the session transcript shows no verify run           ("Branching")
+  parallel-isolation  Agent/Task/delegate_task spawning a parallel or tournament builder without
+                    isolation "worktree" (or worktree-child.sh --variant)     ("Branching")
 """
 import base64, collections, glob, importlib.util, json, os, posixpath, re, shlex, subprocess, sys, time
 
@@ -495,6 +501,10 @@ ANTIGRAVITY_FIELDS = (
     ("Content", "content"),
     ("CodeContent", "content"),
     ("WaitMsBeforeAsync", "timeout"),
+    ("Prompt", "prompt"),
+    ("Role", "description"),
+    ("Workspace", "isolation"),
+    ("TypeName", "subagent_type"),
 )
 USER_REQUEST_TAG = re.compile(r"<user_request>(.*?)</user_request>", re.S)
 PATCH_HEAD = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+?)\s*$")
@@ -1896,7 +1906,7 @@ def check_symlink_node_modules(toks, cwd, env_vars, unlinked):
     return None
 
 
-def check_bash(cmd, cwd):
+def check_bash(cmd, cwd, transcript_path=None):
     cwd = cwd or os.getcwd()
     states = {}
     adds = []
@@ -1905,6 +1915,8 @@ def check_bash(cmd, cwd):
     unlinked_paths = set()
     pending_sub = None
     last_sub_var = None
+    first_ask = None
+    switched_branch = {}
 
     def state(d):
         if d:
@@ -1995,8 +2007,27 @@ def check_bash(cmd, cwd):
                                           "session branch. Plain --force or --force-with-lease alone can destroy a teammate's commit.")
                 if to_main and not state(cdir)[1][1]:
                     return decide("deny", "push-main: this repo is team mode. Push your branch and open a PR.")
+                d_push, (_, solo_push, _) = state(cdir)
+                if solo_push and (to_main or (not targets and solo_current_branch(d_push, switched_branch) in MAIN)):
+                    r = check_solo_risky_push(d_push, rest, switched_branch)
+                    if r:
+                        return r
+            if sub == "merge":
+                d, (in_repo, solo, _) = state(cdir)
+                if in_repo and solo:
+                    r = check_solo_risky_merge(d, rest, switched_branch)
+                    if r:
+                        return r
+                    r = check_solo_merge_verify_step(d, transcript_path, switched_branch)
+                    if r:
+                        return r
             if sub in ("switch", "checkout"):
                 d, (_, solo, shared) = state(cdir)
+                sw_target = switch_target_branch(sub, rest)
+                if sw_target == "-":
+                    sw_target = (git(d, "rev-parse", "--abbrev-ref", "@{-1}") or "").strip() or sw_target
+                if sw_target:
+                    switched_branch[d] = sw_target
                 if shared and not solo and not is_scratch_path(d):
                     pos = [a for a in rest if not a.startswith("-")]
                     changes_branch = (sub == "switch" or any(a in ("-b", "-B", "--orphan", "--detach") for a in rest)
@@ -2006,16 +2037,16 @@ def check_bash(cmd, cwd):
                         return decide("deny", "branch-in-shared: never switch branches in the shared checkout. "
                                               "Other sessions work here. Use your worktree.")
             if sub == "reset" and "--hard" in rest:
-                return decide("ask", "destructive: git reset --hard drops uncommitted work. Confirm with Fernando.")
+                first_ask = first_ask or decide("ask", "destructive: git reset --hard drops uncommitted work. Confirm with Fernando.")
             if sub == "clean" and any(re.match(r"^-[a-zA-Z]*f", a) or a == "--force" for a in rest):
-                return decide("ask", "destructive: git clean -f deletes untracked files. Confirm with Fernando.")
+                first_ask = first_ask or decide("ask", "destructive: git clean -f deletes untracked files. Confirm with Fernando.")
             if toks and os.path.basename(toks[0]) == "rm" and {"r", "f"} <= rm_flags(toks[1:]):
                 paths = [a for a in toks[1:] if not a.startswith("-")]
                 if any(p.rstrip("/*") in ("", "~", "$HOME", "${HOME}", HOME, ".", "..") for p in paths):
-                    return decide("ask", "destructive: rm -rf on a root, home or whole-directory path. Confirm with Fernando.")
+                    first_ask = first_ask or decide("ask", "destructive: rm -rf on a root, home or whole-directory path. Confirm with Fernando.")
             op = production_op(toks, heredocs)
             if op:
-                return decide("ask", f"production-confirm: {op} touches production. Confirm with Fernando.")
+                first_ask = first_ask or decide("ask", f"production-confirm: {op} touches production. Confirm with Fernando.")
             if toks and toks[0] == "gh" and len(toks) > 2 and toks[1] in ("pr", "issue") and toks[2] in ("create", "edit", "comment"):
                 r = check_text(cmd, "PR text" if toks[1] == "pr" else "issue text")
                 if r:
@@ -2042,7 +2073,9 @@ def check_bash(cmd, cwd):
                                           "bash ~/.claude/scripts/self-merge.sh, which runs the tests and verify on the "
                                           "rebased head and merges that PR head only.")
                 if not solo:
-                    return decide("ask", "merge-own: in a team repo a human merges the PR. Confirm with Fernando.")
+                    first_ask = first_ask or decide("ask", "merge-own: in a team repo a human merges the PR. Confirm with Fernando.")
+    if first_ask:
+        return first_ask
     try:
         asks = "sudo" in cmd and runs_sudo(cmd)
     except Exception:
@@ -2062,6 +2095,237 @@ def check_bash(cmd, cwd):
 TRIAGE_SIZE = re.compile(r"^\W*Size:(?![^\n]*small\s*\|\s*medium\s*\|\s*large)\W*(small|medium|large)\b", re.I | re.M)
 TRIAGE_OTHER = re.compile(r"^\W*(Tests|Agents|Branch|End)\W*:", re.I | re.M)
 TRIAGE_INTENT = re.compile(r"^\W*Intent\W*:(.*)$", re.I | re.M)
+TRIAGE_END = re.compile(r"^\W*End\W*:(.*)$", re.I | re.M)
+END_PLACEHOLDER = re.compile(r"<.*|tbd|todo|n/?a|none|see prompt|same as above|done\?", re.I)
+SOLO_RISKY_PATH = re.compile(
+    r"(?:^|/)migrations/|\.sql$"
+    r"|(?:^|/)deploy/|(?:^|/)(?:Dockerfile|docker-compose[^/]*|fly\.toml|wrangler\.toml|vercel\.json)$"
+    r"|\.plist(?:\.tmpl)?$|^\.github/workflows/"
+    r"|(?:^|/)(?:\.env(?:\.[^/]+)?|secrets\.env|[^/]*\.secret(?:\.[^/]+)?)$"
+    r"|(?:^|/)prod(?:uction)?[-_/][^/]*\.(?:db|sqlite|sqlite3|jsonl|csv)$",
+    re.I,
+)
+READONLY_SUBAGENTS = {"reviewer", "reader", "runner", "explore", "plan", "statusline-setup",
+                      "claude-code-guide"}
+PARALLEL_BUILDER_RE = re.compile(
+    r"\b(?:variant tournament|competing builder|parallel builder|builder\s+[a-c]\b|unit-[a-c]\b)\b",
+    re.I,
+)
+MERGE_VALUE_FLAGS = {"-m", "-F", "-s", "-X", "-S", "--message", "--file", "--strategy", "--strategy-option",
+                     "--cleanup", "--into-name", "--gpg-sign", "--log"}
+SWITCH_VALUE_FLAGS = {"-c", "-C", "-b", "-B", "--orphan", "--track", "--conflict"}
+
+
+def risky_path_in(paths):
+    for p in paths:
+        if p and SOLO_RISKY_PATH.search(p):
+            return p
+    return None
+
+
+def solo_current_branch(repo, switched_branch=None):
+    if switched_branch and repo in switched_branch:
+        return switched_branch[repo]
+    return (git(repo, "rev-parse", "--abbrev-ref", "HEAD") or "").strip()
+
+
+def switch_target_branch(sub, rest):
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            break
+        if a in ("-c", "-C", "-b", "-B", "--orphan") and i + 1 < len(rest):
+            return rest[i + 1]
+        if a in SWITCH_VALUE_FLAGS:
+            i += 2
+            continue
+        if a != "-" and a.startswith("-"):
+            i += 1
+            continue
+        return a
+    return None
+
+
+def merge_targets(rest):
+    out = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            out.extend(rest[i + 1:])
+            break
+        if a in MERGE_VALUE_FLAGS:
+            i += 2
+            continue
+        if a != "-" and a.startswith("-"):
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def check_solo_risky_merge(repo, rest, switched_branch=None):
+    cur = solo_current_branch(repo, switched_branch)
+    if cur not in MAIN:
+        return None
+    targets = merge_targets(rest)
+    if not targets:
+        return None
+    base_ref = cur if (switched_branch and repo in switched_branch) else "HEAD"
+    for target in targets:
+        diff_out = git(repo, "diff", "--name-only", f"{base_ref}...{target}") or ""
+        hit = risky_path_in(diff_out.splitlines())
+        if hit:
+            return decide("deny", f"solo-risky-merge: {hit} changes migrations, deploy config, secrets or production data. "
+                                  "Open a PR for Fernando even in solo mode.")
+    return None
+
+
+def check_solo_risky_push(repo, rest, switched_branch=None):
+    pos = [a for a in rest if not a.startswith("-")]
+    refspecs = pos[1:] if len(pos) > 1 else []
+    cur = solo_current_branch(repo, switched_branch)
+    if not refspecs and cur in MAIN:
+        refspecs = [cur]
+    for spec in refspecs:
+        if ":" in spec:
+            src, dst = spec.split(":", 1)
+            src = src.lstrip("+")
+            dst = dst.removeprefix("refs/heads/")
+        else:
+            src = spec.lstrip("+")
+            dst = src.removeprefix("refs/heads/")
+        if dst not in MAIN:
+            continue
+        head_ref = src or (cur if (switched_branch and repo in switched_branch) else "HEAD")
+        if git(repo, "rev-parse", "--verify", "--quiet", f"origin/{dst}"):
+            base = f"origin/{dst}"
+        elif head_ref != dst and git(repo, "rev-parse", "--verify", "--quiet", dst):
+            base = dst
+        elif git(repo, "rev-parse", "--verify", "--quiet", "HEAD~1"):
+            base = "HEAD~1"
+        else:
+            base = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        diff_out = git(repo, "diff", "--name-only", f"{base}...{head_ref}") or ""
+        hit = risky_path_in(diff_out.splitlines())
+        if hit:
+            return decide("deny", f"solo-risky-merge: {hit} changes migrations, deploy config, secrets or production data. "
+                                  "Open a PR for Fernando even in solo mode.")
+    return None
+
+
+def repo_verify_cmd(repo):
+    cfg = (agent_config.get("verifyCmd", repo) or "").strip()
+    if cfg:
+        return cfg
+    if glob.glob(os.path.join(repo, ".claude", "skills", "verify-*", "SKILL.md")):
+        return "scripts/verify"
+    return None
+
+
+def unquote_json_str(val):
+    if isinstance(val, str) and len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            decoded = json.loads(val)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
+    return val if isinstance(val, str) else ""
+
+
+def transcript_bash_commands(tp):
+    cmds = []
+    with open(tp, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else ev
+            content = msg.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "tool_use":
+                        continue
+                    name = str(block.get("name") or "").lower()
+                    inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    if name in ("bash", "run_command"):
+                        c = unquote_json_str(inp.get("command") or inp.get("CommandLine") or "")
+                        if c:
+                            cmds.append(c)
+            tcs = ev.get("tool_calls") if isinstance(ev.get("tool_calls"), list) else []
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                if str(tc.get("name") or "").lower() in ("bash", "run_command"):
+                    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                    c = unquote_json_str(args.get("CommandLine") or args.get("command") or "")
+                    if c:
+                        cmds.append(c)
+            tc = ev.get("toolCall") if isinstance(ev.get("toolCall"), dict) else None
+            if tc and str(tc.get("name") or "").lower() in ("bash", "run_command"):
+                args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                c = unquote_json_str(args.get("command") or args.get("CommandLine") or "")
+                if c:
+                    cmds.append(c)
+            if ev.get("type") == "tool.execution_start" and isinstance(ev.get("data"), dict):
+                data = ev["data"]
+                if str(data.get("toolName") or "").lower() in ("bash", "run_command"):
+                    args = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
+                    c = unquote_json_str(args.get("command") or args.get("CommandLine") or "")
+                    if c:
+                        cmds.append(c)
+    return cmds
+
+
+def transcript_ran_verify(tp, cmd_needle):
+    if not tp or not os.path.isfile(tp):
+        return True
+    try:
+        cmds = transcript_bash_commands(tp)
+    except OSError:
+        return True
+    return any(cmd_needle in c for c in cmds)
+
+
+def check_solo_merge_verify_step(d, tp, switched_branch=None):
+    if not tp or not os.path.isfile(tp):
+        return None
+    if solo_current_branch(d, switched_branch) not in MAIN:
+        return None
+    top = git(d, "rev-parse", "--show-toplevel") or d
+    need = repo_verify_cmd(top)
+    if need and not transcript_ran_verify(tp, need):
+        return decide("deny", f"solo-merge-verify: this solo repo has a verify skill ({need}). "
+                              "Run verify on the rebased branch before merging into main.")
+    return None
+
+
+def check_parallel_isolation(p):
+    tool, ti = p.get("tool_name", ""), p.get("tool_input") or {}
+    if tool not in OFFLOAD_AGENT_TOOLS and tool != "mcp__t3-code__delegate_task":
+        return None
+    sub_type = str(ti.get("subagent_type") or ti.get("TypeName") or "").strip().lower()
+    if sub_type in READONLY_SUBAGENTS:
+        return None
+    iso = str(ti.get("isolation") or ti.get("Workspace") or "").strip().lower()
+    if iso in ("worktree", "remote", "branch", "share"):
+        return None
+    blob = "\n".join(str(ti.get(k) or "") for k in ("description", "prompt", "task", "Prompt", "Role"))
+    if "worktree-child" in blob or "CHILD " in blob:
+        return None
+    if PARALLEL_BUILDER_RE.search(blob):
+        return decide("deny", "parallel-isolation: parallel or tournament builders must set isolation='worktree' "
+                              "(or use a worktree-child.sh --variant checkout in a Home Repo) so writers do not collide.")
+    return None
 INTENT_MIN_WORDS = 3
 INTENT_PLACEHOLDER = re.compile(
     r"<.*"
@@ -2096,6 +2360,11 @@ def intent_ok(value):
     return len(words.split()) >= INTENT_MIN_WORDS and not INTENT_PLACEHOLDER.fullmatch(words)
 
 
+def end_ok(value):
+    clean = re.sub(r"[`*_\"\s]+", " ", value).strip(" .:;,!-'").lower()
+    return bool(clean) and not END_PLACEHOLDER.fullmatch(clean)
+
+
 def triage_problems(text):
     out = []
     intents = TRIAGE_INTENT.findall(text)
@@ -2107,6 +2376,9 @@ def triage_problems(text):
         out.append("Size must say small, medium or large (the template 'small | medium | large' is not a size)")
     if len({m.lower() for m in TRIAGE_OTHER.findall(text)}) < 3:
         out.append("want at least three of the Tests, Agents, Branch and End lines")
+    ends = TRIAGE_END.findall(text)
+    if ends and not any(end_ok(v) for v in ends):
+        out.append("End must state a concrete stop point, not a placeholder (tbd, n/a, none, <...>)")
     return out
 
 
@@ -2789,7 +3061,7 @@ def main(argv=None):
             ti = dict(ti, **{dst: ti[src] for src, dst in COPILOT_FIELDS if src in ti and dst not in ti})
         where = p.get("cwd") or os.getcwd()
         if tool == "Bash":
-            r = check_bash(ti.get("command", ""), where)
+            r = check_bash(ti.get("command", ""), where, p.get("transcript_path"))
             if not r:
                 r = check_subagent_wait(p, copilot) or check_fresh_session(p) or (None if copilot else check_offload(p))
         elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
@@ -2816,7 +3088,7 @@ def main(argv=None):
                 while where and not os.path.isdir(where):
                     where = os.path.dirname(where)
         elif not copilot and (tool == "Workflow" or tool in OFFLOAD_AGENT_TOOLS or tool.startswith("mcp__t3-code__")):
-            r = check_offload(p) or check_claude_delegate(p, antigravity)
+            r = check_offload(p) or check_claude_delegate(p, antigravity) or check_parallel_isolation(p)
             if not r and tool == "mcp__t3-code__pull_request_create":
                 r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
         elif copilot and tool == "task_complete":
