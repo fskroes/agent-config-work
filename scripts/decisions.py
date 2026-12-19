@@ -27,7 +27,9 @@ check       reads each log and prints one line per bad row: wrong header, wrong 
             that ends in a common source, doc or data extension (.py, .sh, .ts, .md, .json, .tsv, .yml,
             .swift, .go and the like), with an optional :LINE or :START-END, is a path, relative to the repo
             root (or absolute). A repo-relative path that was deleted or renamed after logging still passes
-            when git history holds it. URLs, #123, plain words, abbreviations like e.g and i.e, library names
+            when git history holds it, and a repo-relative path:line whose file later shrank still passes
+            when the line existed at the row's commit (or its parent, or HEAD for an uncommitted row). URLs,
+            #123, plain words, abbreviations like e.g and i.e, library names
             like Next.js or Node.js, IANA timezones, rate units (tok/s, latency/run), single-letter slash pairs
             (e/g), common slash prose (before/after), and quoted multi-word test names are not checked.
             CRLF line ends are read like LF. A row of phase challenge must have a decision that starts
@@ -88,6 +90,8 @@ SHA_RE = re.compile(r"^(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])(?:[0-9a-f]{7,12}|[0-
 SHA_MID_RE = re.compile(r"^(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{13,39}$")
 NON_COMMIT_PREV = frozenset({"thread", "session", "agent", "run", "worktree", "id"})
 LINE_SUFFIX = re.compile(r"^(.+?)(?::(\d+)(?:-(\d+))?|#L(\d+)(?:-L(\d+))?)$")
+BLAME_HEADER = re.compile(r"^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$")
+ZERO_SHA = "0" * 40
 FILE_EXTENSIONS = (
     "py", "pyi", "sh", "bash", "zsh", "fish", "js", "mjs", "cjs", "ts", "mts", "tsx", "jsx", "vue", "svelte",
     "md", "mdx", "rst", "txt", "json", "jsonl", "ndjson", "tsv", "csv", "yml", "yaml", "toml", "ini", "cfg",
@@ -272,17 +276,54 @@ def historical_commit_for(repo, name, cache):
     return cache[key]
 
 
-def historical_line_count(repo, sha, name):
+def historical_line_count(repo, sha, name, cache=None):
+    key = ("lines", repo, sha, name)
+    if cache is not None and key in cache:
+        return cache[key]
     kind = git(repo, "cat-file", "-t", f"{sha}:{name}")
     if kind.returncode != 0 or kind.stdout.strip() != "blob":
-        return None
-    r = subprocess.run(["git", "-C", repo, "show", f"{sha}:{name}"], capture_output=True)
-    if r.returncode != 0:
-        return None
-    return line_count_bytes(r.stdout)
+        result = None
+    else:
+        r = subprocess.run(["git", "-C", repo, "show", f"{sha}:{name}"], capture_output=True)
+        result = line_count_bytes(r.stdout) if r.returncode == 0 else None
+    if cache is not None:
+        cache[key] = result
+    return result
 
 
-def evidence_problems(evidence, repo, base, hist_cache=None):
+def row_blame_commits(repo, log_path, cache):
+    key = ("blame", repo, log_path)
+    if key in cache:
+        return cache[key]
+    commits = {}
+    if repo and log_path:
+        rel_log = os.path.relpath(os.path.realpath(log_path), os.path.realpath(repo))
+        if rel_log != ".." and not rel_log.startswith(".." + os.sep) and not os.path.isabs(rel_log):
+            r = git(repo, "blame", "--porcelain", "--", rel_log)
+            if r.returncode == 0:
+                for line in r.stdout.splitlines():
+                    if line.startswith("\t"):
+                        continue
+                    m = BLAME_HEADER.match(line)
+                    if m:
+                        commits[int(m.group(2))] = m.group(1)
+    cache[key] = commits
+    return commits
+
+
+def line_valid_historically(repo, name, last, log_path, row_num, cache):
+    if repo is None:
+        return False
+    sha = row_blame_commits(repo, log_path, cache).get(row_num) if (log_path and row_num is not None) else None
+    revs = (sha, f"{sha}^") if (sha and sha != ZERO_SHA) else ("HEAD",)
+    for rev in revs:
+        n = historical_line_count(repo, rev, name, cache)
+        if n is not None and last <= n:
+            return True
+    return False
+
+
+def evidence_problems(evidence, repo, base, hist_cache=None, log_path=None, row_num=None):
     problems = []
     prev = ""
     cache = hist_cache if hist_cache is not None else {}
@@ -306,21 +347,24 @@ def evidence_problems(evidence, repo, base, hist_cache=None):
         if ABBREVIATION.match(name) or RATIO.match(name) or is_non_path_slash(name) or not ("/" in name or (FILE_NAME.match(name) and not LIBRARY_NAME.match(name))):
             continue
         expanded = os.path.expanduser(name)
+        rel_name = os.path.normpath(expanded)
+        is_repo_rel = (repo is not None and not os.path.isabs(expanded)
+                       and rel_name != ".." and not rel_name.startswith(".." + os.sep) and rel_name != ".")
         full = os.path.join(base, expanded)
         if not os.path.exists(full):
-            sha = None
-            if repo is not None and not os.path.isabs(expanded) and not os.path.normpath(expanded).startswith(".."):
-                sha = historical_commit_for(repo, name.rstrip("/"), cache)
+            sha = historical_commit_for(repo, rel_name, cache) if is_repo_rel else None
             if not sha:
                 problems.append(f"path {name} does not exist")
                 continue
             if start is not None:
-                n = historical_line_count(repo, sha, name)
+                n = historical_line_count(repo, sha, rel_name, cache)
                 if n is None:
                     problems.append(f"{token}: {name} is a folder, it has no lines")
                     continue
                 last = int(end or start)
-                if int(start) < 1 or last < int(start) or last > n:
+                if int(start) < 1 or last < int(start):
+                    problems.append(f"{token}: {name} has {n} lines")
+                elif last > n and not line_valid_historically(repo, rel_name, last, log_path, row_num, cache):
                     problems.append(f"{token}: {name} has {n} lines")
             continue
         if start is not None:
@@ -329,7 +373,9 @@ def evidence_problems(evidence, repo, base, hist_cache=None):
                 continue
             last = int(end or start)
             n = line_count(full)
-            if int(start) < 1 or last < int(start) or last > n:
+            if int(start) < 1 or last < int(start):
+                problems.append(f"{token}: {name} has {n} lines")
+            elif last > n and not (is_repo_rel and line_valid_historically(repo, rel_name, last, log_path, row_num, cache)):
                 problems.append(f"{token}: {name} has {n} lines")
     return problems
 
@@ -388,7 +434,7 @@ def superseded_map(parsed):
     return superseded
 
 
-def check_lines(lines, repo, base):
+def check_lines(lines, repo, base, log_path=None):
     bad = []
     good = []
     if not lines:
@@ -419,7 +465,7 @@ def check_lines(lines, repo, base):
             if not row[name].strip():
                 bad.append((n, f"empty {name}"))
         if n not in superseded:
-            for p in evidence_problems(row["evidence"], repo, base, hist_cache):
+            for p in evidence_problems(row["evidence"], repo, base, hist_cache, log_path=log_path, row_num=n):
                 bad.append((n, f"evidence: {p}"))
         good.append((n, row))
     bad += challenge_rows(good)[0]
@@ -434,7 +480,7 @@ def check_file(path):
         raise UsageError(f"cannot read {path}: {e}")
     folder = os.path.dirname(os.path.abspath(path))
     repo = repo_root(folder)
-    return check_lines(split_lines(data), repo, repo or folder)
+    return check_lines(split_lines(data), repo, repo or folder, log_path=path)
 
 
 def parse_rows(data):
