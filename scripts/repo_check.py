@@ -58,8 +58,8 @@ pre-commit stops:
               Use the contract or the API of B.
   comment     a staged added or modified file of a type the comment scan reads (hooks/comment_scan.py)
               that adds a code comment or a Python docstring, against the same file in HEAD. A kept or moved
-              comment, a shebang or encoding line, a tool directive (noqa, type: ignore, eslint-disable) and
-              a license header pass. Exempt: git config agent.comments allow (old name claude.comments),
+              comment, a shebang or encoding line, a tool directive (noqa, type: ignore, eslint-disable),
+              a license header and a standalone external https:// URL pass. Exempt: git config agent.comments allow (old name claude.comments),
               which only Fernando sets. The same rule as the guard rule new-comment, for Codex and a person.
   skill-history  a staged skills/<name>/SKILL.md that adds a sentence (it may wrap over lines) with a date
               (YYYY-MM-DD) and, within 40 characters of it, a decision word: decided, decision, approved,
@@ -481,7 +481,7 @@ def comment_report(repo, entries):
             more = f" and {len(hits) - 1} more" if len(hits) > 1 else ""
             out.append(f"comment: {path}:{hits[0].line} adds a {hits[0].kind} ('{first}'){more}. Add no code comments "
                        "and no docstrings: rename or restructure the code, put the reason in the commit message, turn "
-                       "a rule into a check. Tool directives and license headers pass.")
+                       "a rule into a check. Tool directives, license headers and standalone external https:// URLs pass.")
     return out
 
 

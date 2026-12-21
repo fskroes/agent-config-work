@@ -74,7 +74,8 @@ Rules (each one names the CLAUDE.md section it enforces):
                     and apply_patch) that adds a comment or a Python docstring. The file after the edit is read
                     whole, so a fragment inside a string or a block comment reads right.
                     Kept and moved comments, shebang and encoding lines, tool directives (noqa, type: ignore,
-                    pragma, eslint-disable, ...), license headers, the work-export markers and Swift MARK: pass.
+                    pragma, eslint-disable, ...), license headers, standalone external https:// URLs, the
+                    work-export markers and Swift MARK: pass.
                     The git hook of repo_check.py (check comment) holds the same rule for Codex and a person.
                     A repo opts out with git config agent.comments allow, which only Fernando sets: the reason
                     goes in the commit message and a rule becomes a check   ("Scope", "Tests and evals")
@@ -475,8 +476,8 @@ NEW_COMMENT_MSG = ("new-comment: line {n} of {name} adds a {kind} ('{line}'){mor
                    "docstrings: nothing checks them, and they can hide a workaround. Fix the root cause. Rename or "
                    "restructure the code so that it needs no comment. Put the reason in the commit message. Turn a "
                    "rule into a check: a test, a lint rule or a guard. Kept and moved comments, shebang lines, tool "
-                   "directives (noqa, type: ignore, eslint-disable) and license headers pass. Fernando sets git config "
-                   "agent.comments allow for a repo that needs comments.")
+                   "directives (noqa, type: ignore, eslint-disable), license headers and standalone external https:// "
+                   "URLs pass. Fernando sets git config agent.comments allow for a repo that needs comments.")
 COPILOT_TOOLS = {"bash": "Bash", "edit": "Edit", "create": "Write", "write": "Write", "multiedit": "MultiEdit", "apply_patch": "Edit",
                  "notebookedit": "NotebookEdit"}
 COPILOT_FIELDS = (("old_str", "old_string"), ("new_str", "new_string"), ("file_text", "content"))

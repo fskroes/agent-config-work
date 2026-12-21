@@ -132,6 +132,32 @@ LICENSE_BODY = re.compile(r"copyright|spdx-license-identifier|licensed under|all
                           re.I)
 BANG_LANGUAGES = frozenset(("shell", "python", "ruby", "perl", "yaml", "lua"))
 BLOCK_PREFIXES = {"sql": ("!", "+"), "haskell": ("#",)}
+LOCAL_TLDS = frozenset(("localhost", "local", "localdomain", "internal", "home", "lan", "arpa", "intranet", "private"))
+EXTERNAL_URL = re.compile(
+    r"https://"
+    r"(?P<host>[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?)+)\.?"
+    r"(?::(?P<port>[1-9]\d{0,4}))?"
+    r"(?:[/?#][A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]*)?"
+)
+EXTERNAL_TLD = re.compile(r"[a-z]{2,}|xn--[a-z0-9-]+")
+
+
+def external_url_comment(text):
+    stripped = text.strip(" \t")
+    if not stripped.startswith("https://"):
+        return False
+    m = EXTERNAL_URL.fullmatch(stripped)
+    if not m:
+        return False
+    host = m.group("host")
+    if len(host) > 253:
+        return False
+    tld = host.rsplit(".", 1)[-1].lower()
+    if tld in LOCAL_TLDS or not EXTERNAL_TLD.fullmatch(tld):
+        return False
+    port = m.group("port")
+    return port is None or int(port) <= 65535
 
 
 def _directive_only(stripped):
@@ -167,10 +193,12 @@ def directive_head(text):
     return None
 
 
-def allowed(comment_text, lang):
+def allowed(comment_text, lang, block=False):
     if lang in BANG_LANGUAGES and comment_text.startswith("!"):
         return True
     if lang == "markup" and "[if" in comment_text[:6]:
+        return True
+    if not block and external_url_comment(comment_text):
         return True
     raw = comment_text.split("\n")
     first = raw[0].lstrip("*") if raw[0].startswith("*") else raw[0]
@@ -1405,7 +1433,7 @@ def _findings(text, path):
     found = _find_all(text, lang)
     block_prefixes = BLOCK_PREFIXES.get(lang, ("!",))
     flags = [
-        f.kind == "comment" and (allowed(f.text, lang) or (f.block and f.text.startswith(block_prefixes))
+        f.kind == "comment" and (allowed(f.text, lang, f.block) or (f.block and f.text.startswith(block_prefixes))
                                  or (f.start <= 1 and text[f.start:f.start + 2] == "#!"))
         for f in found
     ]
