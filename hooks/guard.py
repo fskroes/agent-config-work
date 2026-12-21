@@ -112,6 +112,9 @@ Rules (each one names the CLAUDE.md section it enforces):
                     when the session transcript shows no verify run           ("Branching")
   parallel-isolation  Agent/Task/delegate_task spawning a parallel or tournament builder without
                     isolation "worktree" (or worktree-child.sh --variant)     ("Branching")
+  thread-wait-poll  tight polling (timeoutMs < 10000) or repeated t3_thread_wait calls (direct or via
+                    tool_call) in one turn or window: wait on reactive completion instead of polling
+                                                                              ("Fan-out")
 """
 import base64, collections, glob, importlib.util, json, os, posixpath, re, shlex, subprocess, sys, time
 
@@ -2804,6 +2807,201 @@ def check_offload(p):
     return decide("deny", OFFLOAD_MSG.format(what=what))
 
 
+THREAD_WAIT_MIN_MS = 10000
+try:
+    THREAD_WAIT_MAX_PER_THREAD = int(os.environ.get("GUARD_THREAD_WAIT_MAX_PER_THREAD") or 1)
+except ValueError:
+    THREAD_WAIT_MAX_PER_THREAD = 1
+try:
+    THREAD_WAIT_MAX_TOTAL = int(os.environ.get("GUARD_THREAD_WAIT_MAX_TOTAL") or 3)
+except ValueError:
+    THREAD_WAIT_MAX_TOTAL = 3
+try:
+    THREAD_WAIT_WINDOW_SEC = float(os.environ.get("GUARD_THREAD_WAIT_WINDOW") or 600)
+except ValueError:
+    THREAD_WAIT_WINDOW_SEC = 600.0
+THREAD_WAIT_TAIL = 2 << 20
+THREAD_WAIT_POLL_MSG = ("thread-wait-poll: {why}. Do not poll t3_thread_wait in a loop; end your turn and wait for "
+                        "reactive completion (notifyOnCompletion or child completion wakeup), or call t3_thread_read "
+                        "once notified.")
+
+
+def unwrap_t3_tool_call(tool, ti):
+    if tool != "mcp__t3-code__tool_call":
+        return tool, ti
+    inner_name = ti.get("name")
+    if isinstance(inner_name, str):
+        try:
+            decoded = json.loads(inner_name)
+            if isinstance(decoded, str):
+                inner_name = decoded
+        except ValueError:
+            pass
+    inner_name = str(inner_name or "").strip()
+    if not inner_name:
+        return tool, ti
+    inner_args = _as_dict(ti.get("arguments")) or {}
+    return f"mcp__t3-code__{inner_name}", dict(inner_args)
+
+
+def _unquote_str(val):
+    if isinstance(val, str):
+        try:
+            decoded = json.loads(val)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
+    return str(val or "")
+
+
+def transcript_thread_waits(path, exclude_id=None):
+    if not path or not os.path.isfile(path):
+        return "", []
+    try:
+        size = os.path.getsize(path)
+        start_off = max(0, size - THREAD_WAIT_TAIL)
+        with open(path, "rb") as f:
+            f.seek(start_off)
+            data = f.read()
+    except OSError:
+        return "", []
+    lines = data.splitlines(keepends=True)
+    if start_off > 0 and lines:
+        start_off += len(lines[0])
+        lines = lines[1:]
+    offsets = []
+    pos = start_off
+    for raw in lines:
+        offsets.append(pos)
+        pos += len(raw)
+    waits = []
+    errored_ids = set()
+    turn_anchor = "0"
+    for off, raw in zip(reversed(offsets), reversed(lines)):
+        if prompt_text(raw) is not None:
+            turn_anchor = str(off)
+            break
+        if b"t3_thread_wait" not in raw and b'"tool_result"' not in raw:
+            continue
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if d.get("type") == "user" and not d.get("isSidechain"):
+            blocks = (d.get("message") or {}).get("content")
+            for b in blocks if isinstance(blocks, list) else ():
+                if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error") and b.get("tool_use_id"):
+                    errored_ids.add(b["tool_use_id"])
+            continue
+        if d.get("type") == "assistant" and not d.get("isSidechain"):
+            blocks = (d.get("message") or {}).get("content")
+            for b in blocks if isinstance(blocks, list) else ():
+                if not isinstance(b, dict) or b.get("type") != "tool_use":
+                    continue
+                bid = b.get("id")
+                if (exclude_id and bid == exclude_id) or (bid and bid in errored_ids):
+                    continue
+                name, args = unwrap_t3_tool_call(str(b.get("name") or ""), _as_dict(b.get("input")) or {})
+                if name == "mcp__t3-code__t3_thread_wait":
+                    waits.append(str(args.get("threadId") or "").strip())
+        elif d.get("type") == "PLANNER_RESPONSE":
+            tcs = d.get("tool_calls")
+            for tc in tcs if isinstance(tcs, list) else ():
+                if not isinstance(tc, dict):
+                    continue
+                if exclude_id and tc.get("id") == exclude_id:
+                    continue
+                tc_name = str(tc.get("name") or "")
+                tc_args = _as_dict(tc.get("args")) or {}
+                if tc_name == "mcp_t3-code_tool_call":
+                    name, args = unwrap_t3_tool_call("mcp__t3-code__tool_call", tc_args)
+                elif tc_name == "mcp_t3-code_t3_thread_wait":
+                    name, args = "mcp__t3-code__t3_thread_wait", tc_args
+                elif tc_name == "call_mcp_tool":
+                    tname = _unquote_str(tc_args.get("ToolName")).strip()
+                    targs = _as_dict(tc_args.get("Arguments")) or {}
+                    if tname == "t3_thread_wait":
+                        name, args = "mcp__t3-code__t3_thread_wait", targs
+                    elif tname == "tool_call":
+                        name, args = unwrap_t3_tool_call("mcp__t3-code__tool_call", targs)
+                    else:
+                        continue
+                else:
+                    continue
+                if name == "mcp__t3-code__t3_thread_wait":
+                    waits.append(_unquote_str(args.get("threadId")).strip())
+    return turn_anchor, waits
+
+
+def thread_wait_state_path(sid, agent_id=None):
+    base = os.environ.get("GUARD_THREAD_WAIT_DIR") or os.path.join(HOME, ".local", "state", "agent-thread-wait")
+    key = f"{sid}-{agent_id}" if agent_id else str(sid)
+    return os.path.join(base, "wait-" + re.sub(r"[^\w.-]", "_", key)[:80] + ".json")
+
+
+def check_thread_wait_poll(p):
+    tool, ti = unwrap_t3_tool_call(p.get("tool_name", ""), p.get("tool_input") or {})
+    if tool != "mcp__t3-code__t3_thread_wait":
+        return None
+    raw_timeout = ti.get("timeoutMs")
+    if raw_timeout is not None and raw_timeout != "":
+        try:
+            timeout_ms = float(raw_timeout)
+        except (TypeError, ValueError):
+            timeout_ms = None
+        if timeout_ms is not None and timeout_ms < THREAD_WAIT_MIN_MS:
+            return decide("deny", THREAD_WAIT_POLL_MSG.format(
+                why=f"t3_thread_wait timeoutMs={int(timeout_ms)} is under {THREAD_WAIT_MIN_MS}ms (tight polling)"))
+    tid = _unquote_str(ti.get("threadId")).strip()
+    call_id = p.get("tool_use_id") or p.get("toolCallId") or ""
+    turn_anchor, tr_waits = transcript_thread_waits(p.get("transcript_path"), exclude_id=call_id or None)
+    sid = p.get("session_id")
+    now = time.time()
+    entries = []
+    state_path = thread_wait_state_path(sid, p.get("agent_id")) if sid else None
+    if state_path:
+        try:
+            with open(state_path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, list):
+                for e in loaded:
+                    if not isinstance(e, dict):
+                        continue
+                    ts = e.get("ts")
+                    if not isinstance(ts, (int, float)) or now - ts > THREAD_WAIT_WINDOW_SEC:
+                        continue
+                    if turn_anchor and e.get("turn") != turn_anchor:
+                        continue
+                    if call_id and e.get("id") == call_id:
+                        continue
+                    entries.append(e)
+        except (OSError, ValueError):
+            entries = []
+    same = max(sum(1 for e in entries if e.get("tid") == tid), sum(1 for t in tr_waits if t == tid))
+    total = max(len(entries), len(tr_waits))
+    if same >= THREAD_WAIT_MAX_PER_THREAD:
+        label = f"thread {tid}" if tid else "this thread"
+        return decide("deny", THREAD_WAIT_POLL_MSG.format(
+            why=f"already waited on {label} ({same} prior call(s)) in this turn"))
+    if total >= THREAD_WAIT_MAX_TOTAL:
+        return decide("deny", THREAD_WAIT_POLL_MSG.format(
+            why=f"already made {total} t3_thread_wait calls in this turn"))
+    if state_path:
+        try:
+            entries.append({"ts": now, "tid": tid, "turn": turn_anchor, "id": str(call_id)})
+            os.makedirs(os.path.dirname(state_path), exist_ok=True)
+            tmp = f"{state_path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(entries, f)
+            os.replace(tmp, state_path)
+        except OSError:
+            pass
+    return None
+
+
 def copilot_payload(p):
     sid = p.get("session_id")
     if p.get("transcript_path") or p.get("agent_id") or not isinstance(sid, str) or not re.fullmatch(r"[\w-]+", sid):
@@ -2881,6 +3079,8 @@ def antigravity_payload(p):
     out = dict(p)
     out["tool_name"] = tool
     out["tool_input"] = ti
+    if tc.get("id") and not out.get("tool_use_id"):
+        out["tool_use_id"] = tc["id"]
     if p.get("conversationId") and not out.get("session_id"):
         out["session_id"] = p["conversationId"]
     if p.get("transcriptPath") and not out.get("transcript_path"):
@@ -3089,7 +3289,11 @@ def main(argv=None):
                 while where and not os.path.isdir(where):
                     where = os.path.dirname(where)
         elif not copilot and (tool == "Workflow" or tool in OFFLOAD_AGENT_TOOLS or tool.startswith("mcp__t3-code__")):
-            r = check_offload(p) or check_claude_delegate(p, antigravity) or check_parallel_isolation(p)
+            if tool == "mcp__t3-code__tool_call":
+                tool, ti = unwrap_t3_tool_call(tool, ti)
+                p = dict(p, tool_name=tool, tool_input=ti)
+            r = (check_offload(p) or check_claude_delegate(p, antigravity) or check_parallel_isolation(p)
+                 or check_thread_wait_poll(p))
             if not r and tool == "mcp__t3-code__pull_request_create":
                 r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
         elif copilot and tool == "task_complete":

@@ -46,20 +46,20 @@ Codex skips `guard.py`: no em dash, banned phrases, AI vocabulary, or Copilot co
 
 ## Context and compaction
 
-Deterministic work belongs in a tested script. Decode base64 to a file instead of printing it (`guard.py` `base64`).
+Deterministic work belongs in a tested script. Decode base64 to a file instead of printing it (`guard.py` `base64`). Batch independent read, search, edit, and shell calls per turn.
 
-Compaction keeps Fernando's words verbatim, conclusions, triage lines, tests run, follow-ups, background jobs, and invoked protocol skills. After compaction, run `worktree-guard.sh` (`compact_reminder.py`) and re-invoke listed protocol skills.
+Compaction keeps Fernando's words verbatim, conclusions, triage, tests, follow-ups, jobs, and protocol skills. After compaction, run `worktree-guard.sh` (`compact_reminder.py`) and re-invoke them.
 
 ## Rules
 
-- **Scope**: implement what was asked; file nearby issues via `python3 ~/.claude/scripts/followup.py file` (`file:line`, problem, fix; group cleanups with `--count N`; if exit 3, list in PR body). Add no new code comments or docstrings (`guard.py` `new-comment`, `history-comment`, `repo_check.py` `comment`). Edit files surgically (`guard.py` `rewrite`). Follow code over stale docs.
-- **Tests and outcomes**: ship tests with every behavior change (`repo_check.py`). Fix recurring failures with code/types/lint/hook before prose. Run heavy commands via `python3 ~/.claude/scripts/capped_run.py -- <cmd>` (`guard.py` `unbounded-test`). Check runnable examples via `/verify-examples`. Name the measurable outcome a feature moves and wire a trace/signal.
-- **LLM and architecture**: software LLM calls use local Claude Code (`services/llm/`), not hosted LLM APIs (`repo_check.py` `llm-api`). Pick simplest vanilla tech. Build independent services with typed boundary contracts (`repo_check.py` `cross-import`).
+- **Scope**: only asked work; file nearby issues via `python3 ~/.claude/scripts/followup.py file` (`file:line`, problem, fix; group cleanups with `--count N`; exit 3: PR body). Add no new code comments or docstrings (`new-comment`, `history-comment`, `repo_check.py` `comment`). Edit files surgically (`rewrite`). Follow code over stale docs.
+- **Tests and outcomes**: ship tests with every behavior change (`repo_check.py`). Prefer code/lint/hook fixes over prose. Run heavy commands via `python3 ~/.claude/scripts/capped_run.py -- <cmd>` (`unbounded-test`). Check runnable examples via `/verify-examples`. Name the measurable outcome a feature moves with a trace.
+- **LLM and architecture**: app LLMs use local Claude Code (`services/llm/`), not hosted LLM APIs (`repo_check.py` `llm-api`). Pick simplest vanilla tech. Build independent services with typed boundary contracts (`repo_check.py` `cross-import`).
 
 
 ## Fan-out
 
-Invoke `/large-task` after `large` triage and compaction. Critics run cold (`/critic <deliverable> <reference>`, `guard.py` `subagent-wait`, `offload`, `claude-delegate`).
+Invoke `/large-task` after `large` triage and compaction. Critics run cold (`/critic <deliverable> <reference>`, `guard.py` `subagent-wait`, `offload`, `claude-delegate`). Wait on reactive completion instead of polling `t3_thread_wait` (`thread-wait-poll`).
 
 ## Completion status protocol
 
@@ -68,18 +68,18 @@ End with one status: `DONE`, `DONE_WITH_CONCERNS`, or `(BLOCKED / NEEDS_CONTEXT 
 
 ## Self-rating
 
-Self-rate 1-10 anchored to gaps before committing (1-line for small; fix gaps or cold critic on pass 3 for medium/large).
+Self-rate 1-10 anchored to gaps pre-commit (1 line small; fix gaps or cold critic pass 3 medium/large).
 
 ## After every task
 
-- Stage, commit, rebase, push, open PR (`gh pr create` with change, tests, outcome; `guard.py` `pr-body`, `stacked-pr`), print PR URL. Report restarts with exact commands (or none); list `sudo` commands for Fernando (`guard.py` `sudo`).
-- Long-running jobs: invoke `/background-job`. High-stakes ambiguity: STOP, state ambiguity in one sentence, present 2-3 options with trade-offs, ask Fernando.
+- Stage, commit, rebase, push, open PR (`pr-body`, `stacked-pr`), print URL. Report restarts with exact commands (or none); list `sudo` commands for Fernando (`sudo`).
+- Long-running jobs: invoke `/background-job`. Ambiguity: STOP, state ambiguity in one sentence, give 2-3 options with trade-offs, ask Fernando.
 
 ## Safety and communication
 
-- Do not commit secrets (`guard.py` `secret-stage`) or binaries (`repo_check.py` `binary`), and do not skip hooks with `--no-verify` (`guard.py` `no-verify`). Request missing secrets via `python3 ~/.claude/scripts/secret.py ask` (`guard.py` `secret-read`); give source and exact command/path for user-set secrets.
-- Confirm before destructive ops (`guard.py` `destructive`, `empty-var-path`) and before touching production (`guard.py` `production-confirm`).
-- Direct, concrete, no preamble, short sentences in ASD-STE100 Simplified Technical English; cite exact `file:line`. No em dash, banned phrases, or AI vocabulary (`guard.py` `em-dash`, `words`, `ai-vocab`, `repo_check.py`).
+- Do not commit secrets (`secret-stage`) or binaries (`repo_check.py` `binary`), and do not skip hooks with `--no-verify` (`no-verify`). Request missing secrets via `python3 ~/.claude/scripts/secret.py ask` (`secret-read`); give source and exact command/path for user-set secrets.
+- Confirm before destructive ops (`destructive`, `empty-var-path`) and before touching production (`production-confirm`).
+- Direct, concrete, no preamble, short sentences in ASD-STE100 Simplified Technical English; cite `file:line`. No em dash, banned phrases, or AI vocabulary (`em-dash`, `words`, `ai-vocab`, `repo_check.py`).
 
 ## This machine: work laptop, GitHub Copilot CLI only
 
