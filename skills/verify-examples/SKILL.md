@@ -1,6 +1,6 @@
 ---
 name: verify-examples
-description: "Three-pass verification of runnable reader examples (commands, prompts, exercises, numbers, links) with a verification log before shipping docs, tutorials, prompts, or reports."
+description: "Three-pass verification of runnable examples (commands, prompts, exercises, numbers, links) with a log before shipping docs or reports."
 ---
 
 # Verify every example you ship: three passes, minimum

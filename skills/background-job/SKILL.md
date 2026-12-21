@@ -1,6 +1,6 @@
 ---
 name: background-job
-description: "Protocol for long-running background jobs (batch, migration, backfill, scrape): script-driven progress log, pre-change snapshot, and before/after report. Invoke before starting and after compaction."
+description: "Protocol for long-running jobs (batch, migration, backfill, scrape): progress log, pre-change snapshot, before/after report. Invoke on start and compaction."
 ---
 
 # Background jobs and backfills

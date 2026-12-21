@@ -245,30 +245,168 @@ def git(cwd, *args):
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+REPO_INFO = {}
+REPO_CFG = {}
 REPO_STATE = {}
 
 
-def repo_state(path):
+def nearest_dir(path):
     d = path if os.path.isdir(path) else os.path.dirname(path)
     while d and not os.path.isdir(d):
         d = os.path.dirname(d)
+    return d
+
+
+def _maybe_in_git(d):
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
+        return True
+    cur = d
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return True
+        if os.path.isfile(os.path.join(cur, "HEAD")) and os.path.isdir(os.path.join(cur, "objects")):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def _parse_repo_info(rc, stdout):
+    lines = stdout.splitlines()
+    if rc == 0 and len(lines) >= 4 and lines[0] == "true":
+        return True, lines[1], lines[2], lines[3]
+    if len(lines) >= 3 and lines[0] == "false":
+        return False, lines[1], lines[2], None
+    return False, None, None, None
+
+
+def _cache_repo_info(rd, info):
+    REPO_INFO[rd] = info
+    if info[0] and info[3]:
+        top = os.path.realpath(info[3])
+        if rd == top or rd.startswith(top.rstrip(os.sep) + os.sep):
+            cur = rd
+            while True:
+                REPO_INFO[cur] = info
+                if cur == top:
+                    break
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    break
+                cur = parent
+
+
+def repo_info(path):
+    d = nearest_dir(path)
+    if not d:
+        return False, None, None, None
+    rd = os.path.realpath(d)
+    if rd in REPO_INFO:
+        return REPO_INFO[rd]
+    if not _maybe_in_git(rd):
+        info = (False, None, None, None)
+        REPO_INFO[rd] = info
+        return info
+    try:
+        r = subprocess.run(
+            ["git", "-C", d, "rev-parse", "--path-format=absolute",
+             "--is-inside-work-tree", "--git-dir", "--git-common-dir", "--show-toplevel"],
+            capture_output=True, text=True, timeout=5,
+        )
+        info = _parse_repo_info(r.returncode, r.stdout)
+    except (OSError, subprocess.SubprocessError):
+        info = (False, None, None, None)
+    _cache_repo_info(rd, info)
+    return info
+
+
+def _cfg_scope(d):
+    if not d:
+        return None
+    rd = os.path.realpath(d)
+    info = REPO_INFO.get(rd)
+    if info is None and _maybe_in_git(rd):
+        info = repo_info(d)
+    if info and info[1]:
+        return os.path.realpath(info[1]), os.path.realpath(info[2])
+    return rd
+
+
+def cfg_map(path, *flags):
+    d = nearest_dir(path) if path else None
+    key = (_cfg_scope(d), flags)
+    if key not in REPO_CFG:
+        REPO_CFG[key] = agent_config.read_all(d, *flags)
+    return REPO_CFG[key]
+
+
+def cfg_get(name, path=None, *flags):
+    is_bool = "--bool" in flags
+    rest = tuple(f for f in flags if f != "--bool")
+    return agent_config.pick_raw(cfg_map(path, *rest), name, is_bool)
+
+
+def cfg_both(name, path=None, *flags):
+    is_bool = "--bool" in flags
+    rest = tuple(f for f in flags if f != "--bool")
+    return agent_config.both_raw(cfg_map(path, *rest), name, is_bool)
+
+
+def _prefetch_repo_and_cfg(d, rd):
+    p_info = p_cfg = None
+    try:
+        p_info = subprocess.Popen(
+            ["git", "-C", d, "rev-parse", "--path-format=absolute",
+             "--is-inside-work-tree", "--git-dir", "--git-common-dir", "--show-toplevel"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        p_cfg = subprocess.Popen(
+            ["git", "-C", d, "config", "--null", "--get-regexp", r"^(agent|claude)\."],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        out_info, _ = p_info.communicate(timeout=5)
+        out_cfg, _ = p_cfg.communicate(timeout=5)
+        info = _parse_repo_info(p_info.returncode, out_info)
+        cfg = agent_config.parse_null(out_cfg.decode("utf-8", "replace")) if p_cfg.returncode == 0 else {}
+    except (OSError, subprocess.SubprocessError):
+        for proc in (p_info, p_cfg):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        info = (False, None, None, None)
+        cfg = {}
+    _cache_repo_info(rd, info)
+    scope = (os.path.realpath(info[1]), os.path.realpath(info[2])) if info[1] else rd
+    REPO_CFG[(scope, ())] = cfg
+    return info, cfg
+
+
+def repo_state(path):
+    d = nearest_dir(path)
     if not d:
         return False, False, False
     if d not in REPO_STATE:
-        if git(d, "rev-parse", "--is-inside-work-tree") != "true":
-            REPO_STATE[d] = (False, False, False)
+        rd = os.path.realpath(d)
+        if rd not in REPO_INFO and _maybe_in_git(rd):
+            info, cfg = _prefetch_repo_and_cfg(d, rd)
+            in_tree, gd, cd, _ = info
+            if not in_tree:
+                REPO_STATE[d] = (False, False, False)
+            else:
+                REPO_STATE[d] = (True, agent_config.pick_raw(cfg, "mode") == "solo", bool(gd) and gd == cd)
         else:
-            gd = git(d, "rev-parse", "--path-format=absolute", "--git-dir")
-            cd = git(d, "rev-parse", "--path-format=absolute", "--git-common-dir")
-            REPO_STATE[d] = (True, agent_config.get("mode", d) == "solo", bool(gd) and gd == cd)
+            in_tree, gd, cd, _ = repo_info(d)
+            if not in_tree:
+                REPO_STATE[d] = (False, False, False)
+            else:
+                REPO_STATE[d] = (True, cfg_get("mode", d) == "solo", bool(gd) and gd == cd)
     return REPO_STATE[d]
 
 
 def is_home_repo(path):
-    d = path if os.path.isdir(path) else os.path.dirname(path)
-    while d and not os.path.isdir(d):
-        d = os.path.dirname(d)
-    return bool(d) and agent_config.get("home", d, "--bool") == "true"
+    d = nearest_dir(path)
+    return bool(d) and cfg_get("home", d, "--bool") == "true"
 
 
 def changes_log_in_shared(path):
@@ -356,13 +494,6 @@ def patch_paths(ti):
     return [a or b for t in texts for a, b in PATCH_FILE.findall(t)]
 
 
-def nearest_dir(path):
-    d = path if os.path.isdir(path) else os.path.dirname(path)
-    while d and not os.path.isdir(d):
-        d = os.path.dirname(d)
-    return d
-
-
 def check_home_child(path, p, copilot=False):
     try:
         cwd, sid = p.get("cwd"), p.get("session_id")
@@ -375,11 +506,12 @@ def check_home_child(path, p, copilot=False):
         if not home_dir or not is_home_repo(home_dir):
             return None
         d = nearest_dir(absp)
-        top = d and git(d, "rev-parse", "--show-toplevel")
+        if not d:
+            return None
+        _, _, there, top = repo_info(d)
         if not top:
             return None
-        home_common = git(home_dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        there = git(d, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        _, _, home_common, _ = repo_info(home_dir)
         if not home_common or not there or os.path.realpath(home_common) == os.path.realpath(there):
             return None
         home_common = os.path.realpath(home_common)
@@ -650,7 +782,7 @@ def history_decision(items):
 
 
 def comments_allowed(path):
-    value = agent_config.get("comments", nearest_dir(os.path.dirname(os.path.abspath(os.path.expanduser(path)))))
+    value = cfg_get("comments", nearest_dir(os.path.dirname(os.path.abspath(os.path.expanduser(path)))))
     return (value or "").strip().lower() == "allow"
 
 
@@ -773,10 +905,7 @@ def last_prompt(path):
 
 
 def repo_relative(absp):
-    d = os.path.dirname(absp)
-    while d and not os.path.isdir(d):
-        d = os.path.dirname(d)
-    top = git(d, "rev-parse", "--show-toplevel") if d else None
+    _, _, _, top = repo_info(os.path.dirname(absp))
     if not top:
         return ""
     real = os.path.realpath(absp)
@@ -1595,10 +1724,10 @@ def default_branch_of(repo):
 def check_stacked_pr(base, repo):
     if not base or not repo:
         return None
-    if not git(repo, "rev-parse", "--is-inside-work-tree"):
+    if not repo_info(repo)[0]:
         return None
-    mode = (agent_config.get("mode", repo, "--local", "--no-includes") or "").strip().lower()
-    if mode == "solo" or "verify" in agent_config.both("selfMerge", repo, "--local", "--no-includes"):
+    mode = (cfg_get("mode", repo, "--local", "--no-includes") or "").strip().lower()
+    if mode == "solo" or "verify" in cfg_both("selfMerge", repo, "--local", "--no-includes"):
         return None
     default = default_branch_of(repo)
     if default and base != default:
@@ -2072,7 +2201,7 @@ def check_bash(cmd, cwd, transcript_path=None):
             if gw[:2] == ["pr", "merge"] or (gw[:1] == ["api"] and any(
                     re.search(r"pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|enqueuePullRequest", a) for a in toks)):
                 d, (in_repo, solo, _) = state(None)
-                if in_repo and "verify" in agent_config.both("selfMerge", d, "--local", "--no-includes"):
+                if in_repo and "verify" in cfg_both("selfMerge", d, "--local", "--no-includes"):
                     return decide("deny", "self-merge: this repo merges its own PRs only through "
                                           "bash ~/.claude/scripts/self-merge.sh, which runs the tests and verify on the "
                                           "rebased head and merges that PR head only.")
@@ -2221,7 +2350,7 @@ def check_solo_risky_push(repo, rest, switched_branch=None):
 
 
 def repo_verify_cmd(repo):
-    cfg = (agent_config.get("verifyCmd", repo) or "").strip()
+    cfg = (cfg_get("verifyCmd", repo) or "").strip()
     if cfg:
         return cfg
     if glob.glob(os.path.join(repo, ".claude", "skills", "verify-*", "SKILL.md")):
@@ -2792,7 +2921,7 @@ def check_claude_delegate(p, antigravity):
     if not what:
         return None
     where = p.get("cwd") or os.getcwd()
-    if (agent_config.get("claudeDelegate", where) or "").strip().lower() == "allow":
+    if (cfg_get("claudeDelegate", where) or "").strip().lower() == "allow":
         return None
     return decide("deny", CLAUDE_DELEGATE_MSG.format(what=what))
 
@@ -2802,7 +2931,7 @@ def check_offload(p):
     if not (tool == "Workflow" or tool in OFFLOAD_AGENT_TOOLS or tool.startswith("mcp__t3-code__") or tool == "Bash"):
         return None
     what = offload_what(tool, ti)
-    if not what or (agent_config.get("offload", p.get("cwd") or os.getcwd()) or "").strip().lower() != "deny":
+    if not what or (cfg_get("offload", p.get("cwd") or os.getcwd()) or "").strip().lower() != "deny":
         return None
     return decide("deny", OFFLOAD_MSG.format(what=what))
 
@@ -3025,7 +3154,7 @@ def log_decision(r, tool, cwd, agent):
             return
         out = r["hookSpecificOutput"]
         rule = out["permissionDecisionReason"].replace("[guard] ", "", 1).split(":", 1)[0]
-        common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir") if cwd else None
+        common = repo_info(cwd)[2] if cwd else None
         repo = os.path.basename(os.path.dirname(common)) if common else ""
         line = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "rule": rule,
                 "decision": out["permissionDecision"], "tool": tool, "agent": agent, "repo": repo}
