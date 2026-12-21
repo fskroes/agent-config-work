@@ -23,7 +23,7 @@ this script runs again.
 
 Writes only: ~/.local/share/agent-config-work/{rendered,rendered.*,install.lock}, ~/.local/state/agent-config-work/{installed-version,repo-path,name,backups/}, ~/.copilot/skills/<each folder in
 skills/>, ~/.copilot/copilot-instructions.md,
-~/.copilot/hooks/{guard.json,guard.py,agent_config.py,comment_scan.py}, ~/.claude/scripts/<each file in scripts/>,
+~/.copilot/hooks/{guard.json,guard.py,agent_config.py,comment_scan.py,fresh_session.py}, ~/.claude/scripts/<each file in scripts/>,
 the commit hooks of the repos (see "Repo hooks"), the keys of work-settings.json in ~/.copilot/settings.json, and the marker ~/.copilot/.agent-config-profile
 (`work`: the personal install.sh of agent-config stops on this machine). Idempotent. Anything
 it replaces is moved to ~/.local/state/agent-config-work/backups/<timestamp>/, except the marker, which is
@@ -83,7 +83,7 @@ WSET="$REPO/work-settings.json"
 RENDER="$HOME/.local/share/agent-config-work/rendered"
 
 for f in copilot-instructions.md work-settings.json hooks/guard.json hooks/guard.py hooks/agent_config.py \
-         hooks/comment_scan.py scripts/agent-config.sh scripts/agent-config-status.sh scripts/repo_check.py scripts/repo-hooks.sh; do
+         hooks/comment_scan.py hooks/fresh_session.py scripts/agent-config.sh scripts/agent-config-status.sh scripts/repo_check.py scripts/repo-hooks.sh; do
   [[ -f "$REPO/$f" ]] || { echo "  STOP: missing in this export: $f" >&2; exit 1; }
 done
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d, dict) and d else 1)' "$WSET" 2>/dev/null \
@@ -296,6 +296,7 @@ link hooks/guard.json "$HOME/.copilot/hooks/guard.json"
 link hooks/guard.py   "$HOME/.copilot/hooks/guard.py"
 link hooks/agent_config.py "$HOME/.copilot/hooks/agent_config.py"
 link hooks/comment_scan.py "$HOME/.copilot/hooks/comment_scan.py"
+link hooks/fresh_session.py "$HOME/.copilot/hooks/fresh_session.py"
 for f in "$REPO"/scripts/*; do
   [[ "$(basename "$f")" == .* ]] && continue
   link "scripts/$(basename "$f")" "$HOME/.claude/scripts/$(basename "$f")"

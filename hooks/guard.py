@@ -11,7 +11,7 @@ same fields at the top level, not inside Claude Code's `hookSpecificOutput`.
 Copilot sends the Claude-style payload (`tool_name`, `tool_input`) when the hook
 is registered under the PascalCase event `PreToolUse` (copilot/hooks/guard.json).
 It sends no `transcript_path`: copilot_payload() adds the session's events.jsonl,
-so the rules that read the transcript (triage, fresh-session) hold there too.
+so the rules that read the transcript (triage, fresh-session, runaway-session) hold there too.
 A Copilot sub-agent call carries `agent_id`, like Claude Code's.
 
 Rules (each one names the CLAUDE.md section it enforces):
@@ -115,6 +115,10 @@ Rules (each one names the CLAUDE.md section it enforces):
   thread-wait-poll  tight polling (timeoutMs < 10000) or repeated t3_thread_wait calls (direct or via
                     tool_call) in one turn or window: wait on reactive completion instead of polling
                                                                               ("Fan-out")
+  runaway-session   the main session reached the compaction cap (GUARD_MAX_COMPACTIONS, default 4) or
+                    subagent spawn cap (GUARD_MAX_SUBAGENTS, default 30; 0 disables either) -> ask once
+                    per threshold step; sub-agents (agent_id) and task_complete are not gated
+                                                                              ("Branching", "Fan-out")
 """
 import base64, collections, glob, importlib.util, json, os, posixpath, re, shlex, subprocess, sys, time
 
@@ -2803,6 +2807,222 @@ def check_fresh_session(p):
     return decide("deny", FRESH_SESSION_MSG.format(k=ctx // 1000)) if ctx and ctx > FRESH_SESSION_TOKENS else None
 
 
+DEFAULT_MAX_COMPACTIONS = 4
+DEFAULT_MAX_SUBAGENTS = 30
+RUNAWAY_SUBAGENT_CLAUDE = frozenset(("Agent", "Task"))
+RUNAWAY_SESSION_MSG = ("runaway-session: this session reached {what}. Long or looping sessions re-read full "
+                       "context and burn credits fast. Start a fresh session instead of continuing here, or "
+                       "confirm to continue until the next checkpoint.")
+
+
+def _runaway_limit(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+def runaway_state_path(sid, transcript_path=None):
+    base = os.environ.get("GUARD_RUNAWAY_DIR") or os.path.join(os.path.expanduser("~"), ".local", "state", "agent-runaway")
+    if sid:
+        key = re.sub(r"[^\w.-]", "_", str(sid))[:80]
+    else:
+        import hashlib
+        key = "tr-" + hashlib.sha256(os.path.realpath(transcript_path).encode("utf-8", "replace")).hexdigest()[:24]
+    return os.path.join(base, "runaway-" + key + ".json")
+
+
+def _count_runaway_line(raw):
+    has_compact = b"session.compaction_complete" in raw or b"compact_boundary" in raw
+    has_cp_sub = b"assistant.message" in raw and b"toolRequests" in raw and b'"task"' in raw
+    has_cc_sub = b'"tool_use"' in raw and (b'"Agent"' in raw or b'"Task"' in raw)
+    if not (has_compact or has_cp_sub or has_cc_sub):
+        return 0, 0
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return 0, 0
+    if not isinstance(d, dict):
+        return 0, 0
+    kind = d.get("type")
+    if kind == "session.compaction_complete":
+        data_obj = d.get("data")
+        if (isinstance(data_obj, dict) and not d.get("agentId")
+                and not data_obj.get("parentToolCallId") and data_obj.get("success") is True):
+            return 1, 0
+        return 0, 0
+    if kind == "system":
+        return (1, 0) if d.get("subtype") == "compact_boundary" and not d.get("isSidechain") else (0, 0)
+    if kind == "assistant.message":
+        data_obj = d.get("data")
+        if isinstance(data_obj, dict) and not d.get("agentId") and not data_obj.get("parentToolCallId"):
+            reqs = data_obj.get("toolRequests")
+            if isinstance(reqs, list):
+                n = sum(1 for req in reqs if isinstance(req, dict) and req.get("name") == "task")
+                return 0, n
+        return 0, 0
+    if kind == "assistant":
+        if not d.get("isSidechain"):
+            msg = d.get("message")
+            blocks = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(blocks, list):
+                n = sum(1 for block in blocks
+                        if isinstance(block, dict) and block.get("type") == "tool_use"
+                        and block.get("name") in RUNAWAY_SUBAGENT_CLAUDE)
+                return 0, n
+    return 0, 0
+
+
+def _scan_runaway_from(f, offset):
+    compactions = 0
+    subagents = 0
+    f.seek(offset)
+    pos = offset
+    while True:
+        line = f.readline()
+        if not line:
+            break
+        if line.endswith(b"\n"):
+            pos += len(line)
+            c, s = _count_runaway_line(line)
+            compactions += c
+            subagents += s
+        elif line.strip():
+            try:
+                json.loads(line)
+            except ValueError:
+                break
+            pos += len(line)
+            c, s = _count_runaway_line(line)
+            compactions += c
+            subagents += s
+        else:
+            pos += len(line)
+    return compactions, subagents, pos
+
+
+def _load_runaway_state(state_path, real_tp, st):
+    try:
+        with open(state_path, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict):
+        return None
+    offset = state.get("offset")
+    if (state.get("path") != real_tp or state.get("ino") != st.st_ino
+            or type(offset) is not int or not (0 <= offset <= st.st_size)):
+        return None
+    try:
+        compactions = int(state.get("compactions") or 0)
+        subagents = int(state.get("subagents") or 0)
+        asked_c = int(state.get("asked_compaction_at") or 0)
+        asked_s = int(state.get("asked_subagent_at") or 0)
+    except (TypeError, ValueError):
+        return None
+    return offset, compactions, subagents, asked_c, asked_s
+
+
+def _runaway_update_locked(tp, real_tp, state_path, max_c, max_s):
+    try:
+        st = os.stat(tp)
+    except OSError:
+        return None
+    if not st.st_size:
+        return None
+    loaded = _load_runaway_state(state_path, real_tp, st)
+    if loaded is not None:
+        offset, compactions, subagents, asked_c, asked_s = loaded
+        dirty = False
+    else:
+        offset = compactions = subagents = asked_c = asked_s = 0
+        dirty = True
+    if offset < st.st_size:
+        try:
+            with open(tp, "rb") as f:
+                dc, ds, offset = _scan_runaway_from(f, offset)
+        except OSError:
+            return None
+        compactions += dc
+        subagents += ds
+        dirty = True
+    hit_c = max_c > 0 and (compactions // max_c) * max_c > asked_c
+    hit_s = max_s > 0 and (subagents // max_s) * max_s > asked_s
+    reasons = []
+    if hit_c:
+        asked_c = (compactions // max_c) * max_c
+        reasons.append(f"{compactions} compactions (limit {max_c})")
+        dirty = True
+    if hit_s:
+        asked_s = (subagents // max_s) * max_s
+        reasons.append(f"{subagents} subagent spawns (limit {max_s})")
+        dirty = True
+    if dirty:
+        new_state = {
+            "path": real_tp,
+            "ino": st.st_ino,
+            "offset": offset,
+            "compactions": compactions,
+            "subagents": subagents,
+            "asked_compaction_at": asked_c,
+            "asked_subagent_at": asked_s,
+        }
+        try:
+            os.makedirs(os.path.dirname(state_path), exist_ok=True)
+            tmp = f"{state_path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(new_state, f)
+            os.replace(tmp, state_path)
+        except OSError:
+            pass
+    if not reasons:
+        return None
+    return decide("ask", RUNAWAY_SESSION_MSG.format(what=" and ".join(reasons)))
+
+
+def check_runaway_session(p, tool=""):
+    if p.get("agent_id") or tool == "task_complete":
+        return None
+    max_c = _runaway_limit("GUARD_MAX_COMPACTIONS", DEFAULT_MAX_COMPACTIONS)
+    max_s = _runaway_limit("GUARD_MAX_SUBAGENTS", DEFAULT_MAX_SUBAGENTS)
+    if max_c <= 0 and max_s <= 0:
+        return None
+    tp = p.get("transcript_path")
+    if not tp:
+        return None
+    try:
+        st = os.stat(tp)
+    except OSError:
+        return None
+    if not st.st_size:
+        return None
+    real_tp = os.path.realpath(tp)
+    state_path = runaway_state_path(p.get("session_id"), real_tp)
+    lock_fh = None
+    try:
+        import fcntl
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        lock_fh = open(state_path + ".lock", "a+b")
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if lock_fh is not None:
+            lock_fh.close()
+            lock_fh = None
+    try:
+        return _runaway_update_locked(tp, real_tp, state_path, max_c, max_s)
+    finally:
+        if lock_fh is not None:
+            try:
+                import fcntl
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except (ImportError, OSError):
+                pass
+            lock_fh.close()
+
+
 OFFLOAD_AGENT_TOOLS = ("Agent", "Task")
 OFFLOAD_ISOLATIONS = ("worktree", "remote")
 OFFLOAD_THREADS = 3
@@ -3431,6 +3651,8 @@ def main(argv=None):
             r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
         else:
             r = None
+        if not r:
+            r = check_runaway_session(p, tool)
     except Exception:
         if antigravity:
             print(json.dumps({"decision": "allow"}))
