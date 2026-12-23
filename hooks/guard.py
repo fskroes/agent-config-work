@@ -121,6 +121,9 @@ Rules (each one names the CLAUDE.md section it enforces):
                     subagent spawn cap (GUARD_MAX_SUBAGENTS, default 30; 0 disables either) -> ask once
                     per threshold step; sub-agents (agent_id) and task_complete are not gated
                                                                               ("Branching", "Fan-out")
+  chrome-headless-screenshot  Bash that invokes Chrome or Chromium directly with --screenshot,
+                    --virtual-time-budget or --dump-dom: bare headless Chrome hangs on SSE, WebSocket
+                    and rAF pages; use a bounded CDP or Playwright screenshot script instead
 """
 import base64, collections, glob, importlib.util, json, os, posixpath, re, shlex, subprocess, sys, time
 
@@ -2222,6 +2225,42 @@ def check_symlink_node_modules(toks, cwd, env_vars, unlinked):
     return None
 
 
+CHROME_BIN_NAMES = frozenset({
+    "google chrome",
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "chrome",
+})
+CHROME_HANG_FLAGS = ("--screenshot", "--virtual-time-budget", "--dump-dom")
+CHROME_HANG_MSG = (
+    "chrome-headless-screenshot: bare Chrome/Chromium with --screenshot, --virtual-time-budget or --dump-dom "
+    "hangs indefinitely on SSE, WebSocket and rAF pages. Use a bounded CDP or Playwright screenshot script"
+    " instead."
+)
+
+
+def check_chrome_headless_screenshot(toks, env_vars, body=""):
+    if not toks:
+        return None
+    resolved = expand_path_vars(toks[0], env_vars)
+    base = os.path.basename(resolved.rstrip("/")).lower()
+    if base not in CHROME_BIN_NAMES:
+        return None
+    has_unexpanded = False
+    for arg in toks[1:]:
+        expanded = expand_path_vars(arg, env_vars)
+        if any(expanded == flag or expanded.startswith(flag + "=") for flag in CHROME_HANG_FLAGS):
+            return decide("deny", CHROME_HANG_MSG)
+        if "$" in expanded:
+            has_unexpanded = True
+    if has_unexpanded and any(re.search(r"(?:^|[\s=\"'(])" + re.escape(flag) + r"(?:$|[\s=\"')])", body)
+                              for flag in CHROME_HANG_FLAGS):
+        return decide("deny", CHROME_HANG_MSG)
+    return None
+
+
 def check_bash(cmd, cwd, transcript_path=None):
     cwd = cwd or os.getcwd()
     states = {}
@@ -2288,6 +2327,9 @@ def check_bash(cmd, cwd, transcript_path=None):
                 continue
             record_unlinked_paths(toks, cwd, env_vars, unlinked_paths)
             r = check_symlink_node_modules(toks, cwd, env_vars, unlinked_paths)
+            if r:
+                return r
+            r = check_chrome_headless_screenshot(toks, env_vars, body)
             if r:
                 return r
             if not capped(toks) and os.path.isfile(CAPPED_RUN_PATH):
