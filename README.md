@@ -92,3 +92,16 @@ git pull --ff-only && ./install.sh
 ```
 
 `./install.sh --help` lists every file it writes.
+
+## Optional OS sandbox test checklist (work laptop)
+
+`work-settings.json` ships no OS sandbox keys yet because Copilot CLI sandbox flags and settings must be verified on a laptop where `copilot` is installed. Before adding sandbox keys to `~/.copilot/settings.json` or promoting them to `work-settings.json`, run a single-session smoke test on the work laptop:
+
+1. Check the installed Copilot CLI version and supported sandbox flags or settings keys (`copilot --help` and release notes).
+2. Confirm writes outside the working directory fail (`touch ../sandbox-escape-test` fails with permission denied).
+3. Confirm credential reads fail (`cat ~/.ssh/config` and a throwaway `.env` file outside the allowlist fail).
+4. Confirm daily git and worktree tools pass (`bash ~/.claude/scripts/worktree-guard.sh`, `git status`, `gh auth status`, `gh pr list --limit 1`).
+5. Confirm the project test runner passes inside the sandbox (never put test runners in an unsandboxed exclusion list).
+6. If testing on macOS, note that nested `sandbox-exec` calls fail with `Operation not permitted` inside an active Seatbelt sandbox.
+
+Promote only keys that pass all checks into `copilot/work-settings.json` in the source repo.
