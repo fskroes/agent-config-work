@@ -5,7 +5,7 @@
       {
         "type": "command",
         "bash": "python3 \"$HOME/.copilot/hooks/guard.py\" --format copilot || true",
-        "matcher": "Bash|bash|Edit|edit|Write|create|apply_patch|task|task_complete",
+        "matcher": "Bash|bash|Read|read|view|Edit|edit|Write|create|apply_patch|task|task_complete",
         "timeoutSec": 10
       }
     ]

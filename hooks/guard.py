@@ -30,7 +30,8 @@ Rules (each one names the CLAUDE.md section it enforces):
                     through ~/.claude/scripts/self-merge.sh                    ("Branching")
   self-merge-config git config writes to the self-merge keys, or an edit of a git config
                     file: Fernando sets what may merge without a human merge ("Branching")
-  destructive       git reset --hard, git clean -f, rm -rf on / or ~  -> ask  ("Safety")
+  destructive       git reset --hard, git clean -f, git checkout --, working-tree git restore,
+                    git stash drop/clear, rm -rf on / or ~ -> ask             ("Safety")
   empty-var-path    rm/rsync/cp/mv on a path that starts with $VAR/ when VAR may be empty -> ask ("Safety")
   em-dash / phrase  em dash, banned phrase or AI vocabulary (ai-vocab) in a commit, PR or issue text
                                                                               ("How Fernando wants to be talked to")
@@ -55,8 +56,9 @@ Rules (each one names the CLAUDE.md section it enforces):
                     interaction, so the retry always passes; anything it cannot read is allowed
                     (github/copilot-cli#5664)                                 (copilot/work-overlay.md)
   secret-read       Bash that names a claude-secret Keychain item (service or account) or runs `security
-                    dump-keychain`: a secret reaches a command only through `secret.py run`, so its value never
-                    enters the transcript                                                   ("Safety")
+                    dump-keychain`, or Read of ~/.ssh/*, ~/.aws/*, ~/.zsh_secrets, .env, .env.*, .secret or
+                    secrets.env (after normalizing .. and symlinks; allows .env.example/.sample/.template,
+                    .env.test/.testing and local test fixtures for repo env files only)     ("Safety")
   secret-stage      git add that would stage a credential file (.secret, .env, secrets.env) at any depth:
                     the file is not in .gitignore. Judged by `git add --dry-run` with the same arguments; an
                     argument the shell still expands ($F, $(...)) is judged as -A over the whole repo  ("Safety")
@@ -198,6 +200,104 @@ SECRET_MSG = ("secret-read: the claude-secret Keychain items hold values Fernand
               "transcript. Use: python3 ~/.claude/scripts/secret.py run NAME -- <command> (NAME becomes an env var, "
               "output is redacted), or secret.py list for the names. To get a new one: secret.py ask NAME --why '...'")
 SECRET_FILES = {".secret", ".env", "secrets.env"}
+HOME_VAR_RE = re.compile(r"^(?:\$HOME|\$\{HOME\})(?=$|/|\\)")
+SECRET_READ_BASENAMES = frozenset({".env", ".secret", "secrets.env"})
+SECRET_READ_SAFE_EXACT = frozenset({".env.example", ".env.sample", ".env.template", ".env.test", ".env.testing"})
+SECRET_READ_SAFE_SUFFIXES = (".example", ".sample", ".template")
+TEST_FIXTURE_DIRS = frozenset({"tests", "test", "__tests__", "fixtures"})
+SECRET_FILE_MSG = ("secret-read: {name} is a secret or credential file and must not be read into the transcript. "
+                   "Ask Fernando for the value or use a safe template file (.env.example, .env.sample, .env.template) instead.")
+
+
+def _expand_read_path(path, cwd):
+    home = os.path.expanduser("~")
+    expanded = HOME_VAR_RE.sub(lambda _: home, path)
+    expanded = os.path.expanduser(expanded)
+    if cwd and not os.path.isabs(expanded):
+        expanded = os.path.join(cwd, expanded)
+    absp = os.path.normpath(os.path.abspath(expanded))
+    try:
+        real = os.path.normpath(os.path.realpath(absp))
+    except (OSError, ValueError):
+        real = absp
+    return absp, real, home
+
+
+def _home_roots(home):
+    roots = {os.path.normpath(os.path.abspath(home))}
+    try:
+        roots.add(os.path.normpath(os.path.realpath(home)))
+    except (OSError, ValueError):
+        pass
+    return roots
+
+
+def _is_home_secret(p, home_roots):
+    case_fold = sys.platform == "darwin"
+    cand = p.lower() if case_fold else p
+    for h in home_roots:
+        base = (h.lower() if case_fold else h).rstrip(os.sep)
+        prefix = base + os.sep
+        if not cand.startswith(prefix):
+            continue
+        rel = cand[len(prefix):] if case_fold else p[len(prefix):].lower()
+        if (rel == ".ssh" or rel.startswith(".ssh" + os.sep)
+                or rel == ".aws" or rel.startswith(".aws" + os.sep)
+                or rel == ".zsh_secrets" or rel.startswith(".zsh_secrets" + os.sep)):
+            return True
+    return False
+
+
+def _lexical_repo_root(p):
+    d = os.path.dirname(p)
+    while d:
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+    return None
+
+
+def _in_test_fixture_dir(p):
+    root = _lexical_repo_root(p)
+    if root:
+        rel = os.path.relpath(p, root)
+        if rel == ".." or rel.startswith(".." + os.sep):
+            return False
+        dir_part = os.path.dirname(rel)
+    else:
+        dir_part = os.path.dirname(p)
+    return any(seg.lower() in TEST_FIXTURE_DIRS for seg in dir_part.split(os.sep) if seg)
+
+
+def _is_secret_filename(p):
+    base = os.path.basename(p).lower()
+    if base in SECRET_READ_BASENAMES:
+        return True
+    if base.startswith(".env."):
+        if base in SECRET_READ_SAFE_EXACT or base.endswith(SECRET_READ_SAFE_SUFFIXES):
+            return False
+        return True
+    return False
+
+
+def check_read(path, cwd=None):
+    if not isinstance(path, str) or not path.strip():
+        return None
+    absp, real, home = _expand_read_path(path, cwd)
+    if SECRET_REF.search(path) or SECRET_REF.search(absp) or SECRET_REF.search(real):
+        return decide("deny", SECRET_MSG)
+    home_roots = _home_roots(home)
+    candidates = (absp,) if real == absp else (absp, real)
+    for cand in candidates:
+        if _is_home_secret(cand, home_roots):
+            return decide("deny", SECRET_FILE_MSG.format(name=os.path.basename(cand) or cand))
+    for cand in candidates:
+        if _is_secret_filename(cand) and not _in_test_fixture_dir(cand):
+            return decide("deny", SECRET_FILE_MSG.format(name=os.path.basename(cand) or cand))
+    return None
 ADD_SKIP = re.compile(r"-[a-zA-Z]*[upien][a-zA-Z]*|--(update|patch|interactive|edit|dry-run|refresh)")
 STAGE_MSG = ("secret-stage: this git add would stage {files}. A credential file never enters git: add its name to "
              ".gitignore in this change (check with git check-ignore -v <file>), then stage again. Rule: AGENTS.md 'Safety'.")
@@ -617,11 +717,12 @@ NEW_COMMENT_MSG = ("new-comment: line {n} of {name} adds a {kind} ('{line}'){mor
                    "rule into a check: a test, a lint rule or a guard. Kept and moved comments, shebang lines, tool "
                    "directives (noqa, type: ignore, eslint-disable), license headers and standalone external https:// "
                    "URLs pass. Fernando sets git config agent.comments allow for a repo that needs comments.")
-COPILOT_TOOLS = {"bash": "Bash", "edit": "Edit", "create": "Write", "write": "Write", "multiedit": "MultiEdit", "apply_patch": "Edit",
-                 "notebookedit": "NotebookEdit"}
+COPILOT_TOOLS = {"bash": "Bash", "read": "Read", "view": "Read", "edit": "Edit", "create": "Write", "write": "Write",
+                 "multiedit": "MultiEdit", "apply_patch": "Edit", "notebookedit": "NotebookEdit"}
 COPILOT_FIELDS = (("old_str", "old_string"), ("new_str", "new_string"), ("file_text", "content"))
 ANTIGRAVITY_TOOLS = {
     "run_command": "Bash",
+    "read_file": "Read",
     "edit_file": "Edit",
     "replace_file_content": "Edit",
     "multi_replace_file_content": "MultiEdit",
@@ -1344,8 +1445,86 @@ def strip_git(toks):
     while i < len(toks) and toks[i].startswith("-"):
         if toks[i] == "-C" and i + 1 < len(toks):
             cdir = toks[i + 1]
-        i += 2 if toks[i] in ("-C", "-c") else 1
+        i += 2 if toks[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1
     return (toks[i], toks[i + 1:], cdir) if i < len(toks) else (None, [], cdir)
+
+
+RESTORE_VALUE_FLAGS = frozenset({"--source", "--conflict", "--unified", "--inter-hunk-context", "--pathspec-from-file"})
+
+
+def checkout_discards_worktree(rest):
+    if "--" not in rest:
+        return False
+    idx = rest.index("--")
+    if any(a in ("-h", "--help") for a in rest[:idx]):
+        return False
+    return idx + 1 < len(rest)
+
+
+def restore_discards_worktree(rest):
+    staged = False
+    worktree = False
+    has_target = False
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            if i + 1 < len(rest):
+                has_target = True
+            break
+        if a in ("-h", "--help"):
+            return False
+        if a == "--staged":
+            staged = True
+        elif a == "--no-staged":
+            staged = False
+        elif a == "--worktree":
+            worktree = True
+        elif a == "--no-worktree":
+            worktree = False
+        elif a == "--patch":
+            has_target = True
+        elif a == "--pathspec-from-file":
+            has_target = True
+            i += 1
+        elif a.startswith("--pathspec-from-file="):
+            has_target = True
+        elif a in RESTORE_VALUE_FLAGS:
+            i += 1
+        elif a.startswith("--"):
+            pass
+        elif a.startswith("-") and len(a) > 1:
+            j = 1
+            while j < len(a):
+                ch = a[j]
+                if ch == "h":
+                    return False
+                if ch == "S":
+                    staged = True
+                elif ch == "W":
+                    worktree = True
+                elif ch == "p":
+                    has_target = True
+                elif ch in ("s", "U"):
+                    if j + 1 == len(a):
+                        i += 1
+                    break
+                j += 1
+        else:
+            has_target = True
+        i += 1
+    return has_target and (worktree or not staged)
+
+
+def stash_destructive_op(rest):
+    if not rest or rest[0] not in ("drop", "clear"):
+        return None
+    for a in rest[1:]:
+        if a == "--":
+            break
+        if a in ("-h", "--help"):
+            return None
+    return f"git stash {rest[0]}"
 
 
 def gh_words(toks):
@@ -2160,19 +2339,30 @@ def check_bash(cmd, cwd, transcript_path=None):
                         return r
             if sub in ("switch", "checkout"):
                 d, (_, solo, shared) = state(cdir)
-                sw_target = switch_target_branch(sub, rest)
-                if sw_target == "-":
-                    sw_target = (git(d, "rev-parse", "--abbrev-ref", "@{-1}") or "").strip() or sw_target
-                if sw_target:
-                    switched_branch[d] = sw_target
+                discards = sub == "checkout" and checkout_discards_worktree(rest)
+                if not discards:
+                    sw_target = switch_target_branch(sub, rest)
+                    if sw_target == "-":
+                        sw_target = (git(d, "rev-parse", "--abbrev-ref", "@{-1}") or "").strip() or sw_target
+                    if sw_target:
+                        switched_branch[d] = sw_target
                 if shared and not solo and not is_scratch_path(d):
+                    pre_dash = rest[:rest.index("--")] if "--" in rest else rest
                     pos = [a for a in rest if not a.startswith("-")]
-                    changes_branch = (sub == "switch" or any(a in ("-b", "-B", "--orphan", "--detach") for a in rest)
+                    changes_branch = (sub == "switch" or any(a in ("-b", "-B", "--orphan", "--detach") for a in pre_dash)
                                       or ("--" not in rest and len(pos) == 1 and (pos[0] == "-" or is_branch(d, pos[0])
                                                                                   or is_commit_not_path(d, pos[0]))))
                     if changes_branch:
                         return decide("deny", "branch-in-shared: never switch branches in the shared checkout. "
                                               "Other sessions work here. Use your worktree.")
+                if discards:
+                    first_ask = first_ask or decide("ask", "destructive: git checkout -- discards uncommitted working-tree changes. Confirm with Fernando.")
+            if sub == "restore" and restore_discards_worktree(rest):
+                first_ask = first_ask or decide("ask", "destructive: git restore discards uncommitted working-tree changes. Confirm with Fernando.")
+            if sub == "stash":
+                stash_op = stash_destructive_op(rest)
+                if stash_op:
+                    first_ask = first_ask or decide("ask", f"destructive: {stash_op} permanently deletes stashed work. Confirm with Fernando.")
             if sub == "reset" and "--hard" in rest:
                 first_ask = first_ask or decide("ask", "destructive: git reset --hard drops uncommitted work. Confirm with Fernando.")
             if sub == "clean" and any(re.match(r"^-[a-zA-Z]*f", a) or a == "--force" for a in rest):
@@ -3614,6 +3804,9 @@ def main(argv=None):
             r = check_bash(ti.get("command", ""), where, p.get("transcript_path"))
             if not r:
                 r = check_subagent_wait(p, copilot) or check_fresh_session(p) or (None if copilot else check_offload(p))
+        elif tool == "Read":
+            path = ti.get("file_path") or ti.get("path")
+            r = check_read(path, where)
         elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
             path = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
             named = any(k in ti for k in ("file_path", "notebook_path", "path"))
