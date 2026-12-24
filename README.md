@@ -56,7 +56,7 @@ flowchart LR
 | Sandbox smoke test (`scripts/sandbox-smoke.sh`) | Run the 6-step OS sandbox checklist and `/delegate` / `&` probe, printing one JSON verdict and candidate `work-settings.json` keys. |
 | Commit hooks (`scripts/repo_check.py`, `scripts/repo-hooks.sh`) | The same commit rules for every agent and every person, in each repo under `~/dev`. |
 | Review policy (`REVIEW.md`, `scripts/review_policy.py`) | Deterministic PR risk tiers and human-gated path classifier. |
-| Skills (`skills/`) | `large-task`, `critic`, `verify-examples`, `background-job`, `show-me`, `reframe`. |
+| Skills (`skills/`) | `large-task`, `critic`, `verify-examples`, `background-job`, `show-me`, `reframe`, `verify-setup`. |
 | Version stamp (`VERSION`) | Auto-generated release date, content hash, and source commit SHA for this export. |
 | Settings (`work-settings.json`) | Sub-agent models and effort, merged into `~/.copilot/settings.json`. |
 
