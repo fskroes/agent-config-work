@@ -2097,11 +2097,12 @@ def check_bash(cmd, cwd, transcript_path=None):
 
 
 SOLO_RISKY_PATH = re.compile(
-    r"(?:^|/)migrations/|\.sql$"
-    r"|(?:^|/)deploy/|(?:^|/)(?:Dockerfile|docker-compose[^/]*|fly\.toml|wrangler\.toml|vercel\.json)$"
+    r"(?:^|/)migrations?/|\.sql$"
+    r"|(?:^|/)deploy/|(?:^|/)(?:Dockerfile(?:\.[^/]+)?|docker-compose[^/]*|fly\.toml|wrangler\.toml|vercel\.json)$"
     r"|\.plist(?:\.tmpl)?$|^\.github/workflows/"
-    r"|(?:^|/)(?:\.env(?:\.[^/]+)?|secrets\.env|[^/]*\.secret(?:\.[^/]+)?)$"
-    r"|(?:^|/)prod(?:uction)?[-_/][^/]*\.(?:db|sqlite|sqlite3|jsonl|csv)$",
+    r"|(?:^|/)REVIEW\.md$|(?:^|/)scripts/(?:release|publish)[^/]*$"
+    r"|(?:^|/)(?:\.env(?:\.[^/]+)?|[^/]*\.env|secrets\.env|[^/]*\.secret(?:\.[^/]+)?)$|\.(?:pem|key|p12)$"
+    r"|(?:^|/)prod(?:uction)?(?:[-_.][^/]*)?\.(?:db|sqlite|sqlite3|jsonl|csv)$",
     re.I,
 )
 READONLY_SUBAGENTS = {"reviewer", "reader", "runner", "explore", "plan", "statusline-setup",

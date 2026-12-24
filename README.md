@@ -54,6 +54,7 @@ flowchart LR
 | Worktree scripts (`scripts/worktree-*.sh`) | Give each agent session its own git worktree and branch, so parallel sessions never edit the same files. |
 | Status check (`scripts/agent-config-status.sh`) | Compare installed version, local clone HEAD, and `origin/main` in one line. |
 | Commit hooks (`scripts/repo_check.py`, `scripts/repo-hooks.sh`) | The same commit rules for every agent and every person, in each repo under `~/dev`. |
+| Review policy (`REVIEW.md`, `scripts/review_policy.py`) | Deterministic PR risk tiers and human-gated path classifier. |
 | Skills (`skills/`) | `large-task`, `critic`, `verify-examples`, `background-job`, `show-me`, `reframe`. |
 | Version stamp (`VERSION`) | Auto-generated release date, content hash, and source commit SHA for this export. |
 | Settings (`work-settings.json`) | Sub-agent models and effort, merged into `~/.copilot/settings.json`. |
@@ -66,6 +67,7 @@ flowchart LR
 | `skills/<name>/` | `~/.copilot/skills/<name>/` |
 | `hooks/` | `~/.copilot/hooks/` |
 | `scripts/` | `~/.claude/scripts/` |
+| `REVIEW.md` | PR review policy reference (exported from `agent-config`; do not edit here) |
 | `VERSION` | stamped into `~/.local/state/agent-config-work/installed-version` and the `copilot-instructions.md` header |
 | `work-settings.json` | keys merged into `~/.copilot/settings.json` |
 

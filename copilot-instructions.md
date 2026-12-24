@@ -20,13 +20,13 @@ Test what you touch; full suite for large/contract changes. State what actually 
 
 Do not work in the shared checkout or push to `main` (`shared-checkout`, `branch-in-shared`, `push-main`). `agent.mode solo` disables worktrees.
 
-- In a linked worktree, skip setup; else run `bash ~/.claude/scripts/worktree-setup.sh [type/]<slug> [base]` (unlisted `agent.branchTypes` print `STOP:`).
+- Outside linked worktrees, run `bash ~/.claude/scripts/worktree-setup.sh [type/]<slug> [base]` (unlisted `agent.branchTypes` print `STOP:`).
 - Bootstrap: `bash ~/.claude/scripts/worktree-bootstrap.sh` (unlink symlinked `node_modules` before `npm ci`/`install`, `symlink-node-modules`). Fork single-writer handles (db, port, container) with `${CLAUDE_CODE_SESSION_ID:0:8}`.
 - Next task: new session above 150k context (`fresh-session`, `runaway-session`), else `bash ~/.claude/scripts/worktree-next.sh [type/]<slug> [base]`.
 - Guard writes/compaction: `bash ~/.claude/scripts/worktree-guard.sh` (`compact_reminder.py`); re-invoke active protocol skills after compaction.
 - Parallel writers use `isolation: "worktree"` (`parallel-isolation`). Critics run cold (`/critic <deliverable> <reference>`, `subagent-wait`, `offload`, `claude-delegate`). Wait on reactive completion instead of polling `t3_thread_wait` (`thread-wait-poll`).
 - Ship: stage, commit, rebase, push (`git push --force-with-lease --force-if-includes`, `force-push`), open PR for human merge (`merge-own`, `pr-body`, `stacked-pr`), print URL. Solo mode: run verify before merging (`solo-merge-verify`); migrations, deploy config, secrets, or production data go to a PR for Fernando (`solo-risky-merge`).
-- Self-merge (`agent.selfMerge verify`, Fernando only, `self-merge-config`): open PR then `bash ~/.claude/scripts/self-merge.sh` (`self-merge`). Cleanup is automatic (`reaper.py`).
+- Self-merge (`agent.selfMerge verify`, Fernando only, `self-merge-config`): `REVIEW.md` (`review_policy.py`) gates `bash ~/.claude/scripts/self-merge.sh` (`self-merge`). Cleanup is automatic (`reaper.py`).
 - Report restarts with exact commands (or none); list `sudo` commands for Fernando (`sudo`). Long-running jobs: invoke `/background-job`.
 
 ## Rules
