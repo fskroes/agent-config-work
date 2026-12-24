@@ -6,15 +6,15 @@
 
 Search before building, test before shipping, ship the finished change. Do not ask permission for reversible steps (`turn_end.py`). Do not create Markdown files unless asked (`guard.py` `new-doc`).
 
-Stop only for: prompt stop point (default: PR open), destructive action, production change, scope change, or ambiguity (STOP, state ambiguity in one sentence, give 2-3 options, ask Fernando). Try CLI/API before handing steps to Fernando. On questions or "don't implement yet", your assessment is the whole deliverable; change nothing.
+Stop only for: prompt stop point (default: PR open), destructive action, production change, scope change, or ambiguity (STOP, state ambiguity in one sentence, 2-3 options, ask Fernando). Try CLI/API first. On questions/"don't implement yet", your assessment is the whole deliverable; edit nothing.
 
 ## Scope and sizing
 
-- **small** (1-2 file non-behavioral edit): solo, touched checks.
+- **small** (1-2 file non-behavioral): solo, touched checks.
 - **medium** (one module): solo unless splittable, touched suite, regression test, cold `/critic`.
-- **large** (new feature, contract/architecture change, judgment-heavy): invoke `/large-task` (re-invoke after compaction).
+- **large** (new feature, contract/architecture, judgment-heavy): invoke `/large-task` (re-invoke after compaction).
 
-Test what you touch; full suite for large/contract changes. State what actually ran in the final report.
+Test touched code; full suite on large/contract changes. State what actually ran in the final report.
 
 ## Branching
 
@@ -24,15 +24,16 @@ Do not work in the shared checkout or push to `main` (`shared-checkout`, `branch
 - Bootstrap: `bash ~/.claude/scripts/worktree-bootstrap.sh` (unlink symlinked `node_modules` before `npm ci`/`install`, `symlink-node-modules`). Fork single-writer handles (db, port, container) with `${CLAUDE_CODE_SESSION_ID:0:8}`.
 - Next task: new session above 150k context (`fresh-session`, `runaway-session`), else `bash ~/.claude/scripts/worktree-next.sh [type/]<slug> [base]`.
 - Guard writes/compaction: `bash ~/.claude/scripts/worktree-guard.sh` (`compact_reminder.py`); re-invoke active protocol skills after compaction.
-- Parallel writers use `isolation: "worktree"` (`parallel-isolation`). Critics run cold (`/critic <deliverable> <reference>`, `subagent-wait`, `offload`, `claude-delegate`). Wait on reactive completion instead of polling `t3_thread_wait` (`thread-wait-poll`).
-- Ship: stage, commit, rebase, push (`git push --force-with-lease --force-if-includes`, `force-push`), open PR for human merge (`merge-own`, `pr-body`, `stacked-pr`), print URL. Solo mode: run verify before merging (`solo-merge-verify`); migrations, deploy config, secrets, or production data go to a PR for Fernando (`solo-risky-merge`).
+- Parallel writers use `isolation: "worktree"` (`parallel-isolation`). Critics run cold (`/critic`, `subagent-wait`, `offload`, `claude-delegate`). Wait on reactive completion instead of polling `t3_thread_wait` (`thread-wait-poll`).
+- Ship: stage, commit, rebase, push (`git push --force-with-lease --force-if-includes`, `force-push`), open PR for human merge (`merge-own`, `pr-body`, `stacked-pr`), print URL. Solo: run verify before merging (`solo-merge-verify`); migrations, deploy config, secrets, or production data go to a PR for Fernando (`solo-risky-merge`).
 - Self-merge (`agent.selfMerge verify`, Fernando only, `self-merge-config`): `REVIEW.md` (`review_policy.py`) gates `bash ~/.claude/scripts/self-merge.sh` (`self-merge`). Cleanup is automatic (`reaper.py`).
 - Report restarts with exact commands (or none); list `sudo` commands for Fernando (`sudo`). Long-running jobs: invoke `/background-job`.
 
 ## Rules
 
+- Read `docs/{PRODUCT,DESIGN,SECURITY}.md` when present before editing.
 - **Scope**: only asked work; file nearby issues via `python3 ~/.claude/scripts/followup.py file` (`file:line`, problem, fix; group cleanups with `--count N`; exit 3: PR body). Add no new code comments or docstrings (`repo_check.py` `comment`). Code overrides stale docs.
-- **Tests and outcomes**: ship tests with every behavior change (`repo_check.py`). Prefer code/lint/hook fixes over prose. Deterministic work belongs in a tested script. Run heavy commands via `python3 ~/.claude/scripts/capped_run.py -- <cmd>` (`unbounded-test`). Decode base64 to a file instead of printing it (`base64`). Check runnable examples via `/verify-examples`. Name the measurable outcome a feature moves (with trace).
+- **Tests and outcomes**: ship tests with every behavior change (`repo_check.py`). Prefer code/lint/hook over prose. Deterministic work belongs in a tested script. Run heavy commands via `python3 ~/.claude/scripts/capped_run.py -- <cmd>` (`unbounded-test`). Decode base64 to a file instead of printing it (`base64`). Check runnable examples via `/verify-examples`. Name the measurable outcome a feature moves (traced).
 - **LLM and architecture**: app LLMs use local Claude Code (`services/llm/`), not hosted LLM APIs (`repo_check.py` `llm-api`). Pick simplest vanilla tech. Build independent services with typed boundary contracts (`repo_check.py` `cross-import`).
 
 
