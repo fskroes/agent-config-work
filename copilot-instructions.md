@@ -6,107 +6,50 @@
 
 Search before building, test before shipping, ship the finished change. Do not ask permission for reversible steps (`turn_end.py`). Do not create Markdown files unless asked (`guard.py` `new-doc`).
 
-Stop only for: End line, destructive action, production change, scope change, or Confusion protocol. Try CLI/HTTP API before handing steps to Fernando.
+Stop only for: prompt stop point (default: PR open), destructive action, production change, scope change, or ambiguity (STOP, state ambiguity in one sentence, give 2-3 options, ask Fernando). Try CLI/API before handing steps to Fernando. On questions or "don't implement yet", your assessment is the whole deliverable; change nothing.
 
-When Fernando asks a question or says "don't implement yet", your assessment is the whole deliverable; change nothing. Explain why code works and where it can break before calling work done.
+## Scope and sizing
 
-## Task sizing
+- **small** (1-2 file non-behavioral edit): solo, touched checks.
+- **medium** (one module): solo unless splittable, touched suite, regression test, cold `/critic`.
+- **large** (new feature, contract/architecture change, judgment-heavy): invoke `/large-task` (re-invoke after compaction).
 
-Run Branching setup first (if not already in a linked worktree), then print the six-line triage block via `python3 ~/.claude/scripts/triage.py` (`guard.py` `triage`):
-
-```
-Intent: <request in your own words>
-Size: small | medium | large, why
-Tests: local (which) | full suite, why
-Agents: solo | fan-out (count, units), why
-Branch: <branch> in <worktree path>
-End: <stop point from prompt, or default PR open>
-```
-
-- **small**: 1-2 file non-behavioral edit; solo, touched checks, 1-line self-rating.
-- **medium**: localized fix/change in one module; solo unless splittable, touched suite, regression test, cold `/critic`.
-- **large**: new feature, contract/architecture change, or judgment-heavy work; `/large-task`.
-
-When torn, pick the smaller size; escalate and reprint triage if blast radius grows. Test what you touch; run full suite for large/contract changes. State what actually ran in the final report.
+Test what you touch; full suite for large/contract changes. State what actually ran in the final report.
 
 ## Branching
 
-Do not work in the shared checkout or push to `main` (`guard.py` `shared-checkout`, `branch-in-shared`, `push-main`). `agent.mode solo` disables worktrees.
+Do not work in the shared checkout or push to `main` (`shared-checkout`, `branch-in-shared`, `push-main`). `agent.mode solo` disables worktrees.
 
-- If already in a linked worktree on a non-default branch, skip setup. Otherwise run `bash ~/.claude/scripts/worktree-setup.sh [type/]<slug> [base]` (unlisted `agent.branchTypes` print `STOP:`).
-- Bootstrap: `bash ~/.claude/scripts/worktree-bootstrap.sh` (unlink symlinked `node_modules` before `npm ci`/`install`, `guard.py` `symlink-node-modules`). Fork single-writer handles (db, port, container) with `${CLAUDE_CODE_SESSION_ID:0:8}`.
-- Next task: new session above 150k context (`guard.py` `fresh-session`), else `bash ~/.claude/scripts/worktree-next.sh [type/]<slug> [base]`.
-- Guard before writes and after compaction: `bash ~/.claude/scripts/worktree-guard.sh`.
-- Parallel writers use `isolation: "worktree"` (`guard.py` `parallel-isolation`).
-- Ship: rebase, push (`git push --force-with-lease --force-if-includes` after rebases, `guard.py` `force-push`), open PR for human merge (`guard.py` `merge-own`). In `solo` mode, run verify before merging (`guard.py` `solo-merge-verify`); migrations, deploy config, secrets, or production data go to a PR for Fernando (`guard.py` `solo-risky-merge`).
-- Self-merge (`agent.selfMerge verify`, set only by Fernando, `guard.py` `self-merge-config`): open PR then `bash ~/.claude/scripts/self-merge.sh` (`guard.py` `self-merge`). Cleanup is automatic (`reaper.py`).
-
-Codex skips `guard.py`: no em dash, banned phrases, AI vocabulary, or Copilot co-author; no git config edits; confirm before `git clean -f`/`git reset --hard`; guard `rm`/`rsync`/`cp`/`mv` vars with `${VAR:?}`.
-
-
-## Context and compaction
-
-Deterministic work belongs in a tested script. Decode base64 to a file instead of printing it (`guard.py` `base64`). Batch independent read, search, edit, and shell calls per turn.
-
-Compaction keeps Fernando's words verbatim, conclusions, triage, tests, follow-ups, jobs, and protocol skills. After compaction, run `worktree-guard.sh` (`compact_reminder.py`) and re-invoke them.
+- In a linked worktree, skip setup; else run `bash ~/.claude/scripts/worktree-setup.sh [type/]<slug> [base]` (unlisted `agent.branchTypes` print `STOP:`).
+- Bootstrap: `bash ~/.claude/scripts/worktree-bootstrap.sh` (unlink symlinked `node_modules` before `npm ci`/`install`, `symlink-node-modules`). Fork single-writer handles (db, port, container) with `${CLAUDE_CODE_SESSION_ID:0:8}`.
+- Next task: new session above 150k context (`fresh-session`, `runaway-session`), else `bash ~/.claude/scripts/worktree-next.sh [type/]<slug> [base]`.
+- Guard writes/compaction: `bash ~/.claude/scripts/worktree-guard.sh` (`compact_reminder.py`); re-invoke active protocol skills after compaction.
+- Parallel writers use `isolation: "worktree"` (`parallel-isolation`). Critics run cold (`/critic <deliverable> <reference>`, `subagent-wait`, `offload`, `claude-delegate`). Wait on reactive completion instead of polling `t3_thread_wait` (`thread-wait-poll`).
+- Ship: stage, commit, rebase, push (`git push --force-with-lease --force-if-includes`, `force-push`), open PR for human merge (`merge-own`, `pr-body`, `stacked-pr`), print URL. Solo mode: run verify before merging (`solo-merge-verify`); migrations, deploy config, secrets, or production data go to a PR for Fernando (`solo-risky-merge`).
+- Self-merge (`agent.selfMerge verify`, Fernando only, `self-merge-config`): open PR then `bash ~/.claude/scripts/self-merge.sh` (`self-merge`). Cleanup is automatic (`reaper.py`).
+- Report restarts with exact commands (or none); list `sudo` commands for Fernando (`sudo`). Long-running jobs: invoke `/background-job`.
 
 ## Rules
 
-- **Scope**: only asked work; file nearby issues via `python3 ~/.claude/scripts/followup.py file` (`file:line`, problem, fix; group cleanups with `--count N`; exit 3: PR body). Add no new code comments or docstrings (`new-comment`, `history-comment`, `repo_check.py` `comment`). Edit files surgically (`rewrite`). Follow code over stale docs.
-- **Tests and outcomes**: ship tests with every behavior change (`repo_check.py`). Prefer code/lint/hook fixes over prose. Run heavy commands via `python3 ~/.claude/scripts/capped_run.py -- <cmd>` (`unbounded-test`). Check runnable examples via `/verify-examples`. Name the measurable outcome a feature moves with a trace.
+- **Scope**: only asked work; file nearby issues via `python3 ~/.claude/scripts/followup.py file` (`file:line`, problem, fix; group cleanups with `--count N`; exit 3: PR body). Add no new code comments or docstrings (`repo_check.py` `comment`). Code overrides stale docs.
+- **Tests and outcomes**: ship tests with every behavior change (`repo_check.py`). Prefer code/lint/hook fixes over prose. Deterministic work belongs in a tested script. Run heavy commands via `python3 ~/.claude/scripts/capped_run.py -- <cmd>` (`unbounded-test`). Decode base64 to a file instead of printing it (`base64`). Check runnable examples via `/verify-examples`. Name the measurable outcome a feature moves (with trace).
 - **LLM and architecture**: app LLMs use local Claude Code (`services/llm/`), not hosted LLM APIs (`repo_check.py` `llm-api`). Pick simplest vanilla tech. Build independent services with typed boundary contracts (`repo_check.py` `cross-import`).
 
 
-## Fan-out
-
-Invoke `/large-task` after `large` triage and compaction. Critics run cold (`/critic <deliverable> <reference>`, `guard.py` `subagent-wait`, `offload`, `claude-delegate`). Wait on reactive completion instead of polling `t3_thread_wait` (`thread-wait-poll`).
-
-## Completion status protocol
-
-End with one status: `DONE`, `DONE_WITH_CONCERNS`, or `(BLOCKED / NEEDS_CONTEXT / STOPPED)` (no "partially done"):
-- **STOPPED**: Not done, because evidence showed it is not worth doing. Name the evidence and the decision row (file and ts) that holds Fernando's answer.
-
-## Self-rating
-
-Self-rate 1-10 anchored to gaps pre-commit (1 line small; fix gaps or cold critic pass 3 medium/large).
-
-## After every task
-
-- Stage, commit, rebase, push, open PR (`pr-body`, `stacked-pr`), print URL. Report restarts with exact commands (or none); list `sudo` commands for Fernando (`sudo`).
-- Long-running jobs: invoke `/background-job`. Ambiguity: STOP, state ambiguity in one sentence, give 2-3 options with trade-offs, ask Fernando.
-
 ## Safety and communication
 
-- Do not commit secrets (`secret-stage`) or binaries (`repo_check.py` `binary`), and do not skip hooks with `--no-verify` (`no-verify`). Request missing secrets via `python3 ~/.claude/scripts/secret.py ask` (`secret-read`); give source and exact command/path for user-set secrets.
+- Do not commit secrets (`secret-stage`) or binaries (`repo_check.py` `binary`); do not skip hooks with `--no-verify` (`no-verify`). Request missing secrets via `python3 ~/.claude/scripts/secret.py ask` (`secret-read`); give source and exact command/path for user-set secrets.
 - Confirm before destructive ops (`destructive`, `empty-var-path`) and before touching production (`production-confirm`).
-- Direct, concrete, no preamble, short sentences in ASD-STE100 Simplified Technical English; cite `file:line`. No em dash, banned phrases, or AI vocabulary (`em-dash`, `words`, `ai-vocab`, `repo_check.py`).
+- Direct, concrete, no preamble, short sentences; cite `file:line`. No em dash (`repo_check.py`).
+- End with one status: `DONE`, `DONE_WITH_CONCERNS`, or `(BLOCKED / NEEDS_CONTEXT / STOPPED)` (no "partially done"):
+- **STOPPED**: Not done, because evidence showed it is not worth doing. Name the evidence and the decision row (file and ts) that holds Fernando's answer.
 
 ## This machine: work laptop, GitHub Copilot CLI only
 
-These rules replace the parts of the text above that do not fit this machine.
+Overrides above rules for GitHub Copilot CLI (no Claude Code or Codex CLI here):
 
-- Claude Code is not installed here. Codex CLI is not installed here. You run in GitHub Copilot CLI. Claude and Codex models are reachable only through Copilot.
-- The text above and the skills use Claude Code tool names. Use the Copilot tool that does the same job. If Copilot has none, do the step by hand and say so out loud.
-  - Agent tool, `subagent_type`, `model`: use Copilot's sub-agent tool (`task`). If it does not fit, do the work yourself in order.
-  - Never use `/delegate` or the `&` prefix as a sub-agent. They send the work to the cloud coding agent, which commits your changes to a new branch and opens a pull request.
-  - `isolation: "worktree"`: no flag exists here. Run `git worktree add` yourself for each parallel builder.
-  - EnterWorktree: run `bash ~/.claude/scripts/worktree-setup.sh [type/]<slug> [base]` from the shared checkout, then `cd` into the `WORKTREE` path it prints. ExitWorktree: `cd` back. Use one plain command per call.
-  - Workflow tool: not available. Run the steps one by one.
-  - Skill tool: Copilot loads a skill when its description matches. Name the skill in your prompt if it does not load. You can also read its `SKILL.md` file.
-  - `context: fork`: not available. Start a fresh sub-agent with only the skill text and the arguments. If you cannot, say that the critic is not cold.
-  - `claude -p` and `codex` calls: do not run them. They do not exist here.
-- These scripts of the text above are not installed here: `triage.py`, `secret.py`, `self-merge.sh`. Do the step by hand instead.
-  - `triage.py`: print the triage block as reply text. The guard accepts that.
-  - `secret.py`: never ask for a secret in the chat. Use the secret request of your harness (in T3 Code, the `request_secret` tool), or ask the user to put it in an environment variable you name. Never read the Keychain.
-  - `self-merge.sh`: no self-merge exists here. Open the PR and the user merges it.
-- Skip `~/.claude/agent-metrics/critic_log.py`. It is not installed here. Write the critic round count in your report.
-- The rule "LLM access: local Claude Code, not the API" does not apply here. Follow the project's own rule for LLM calls. If the project has none, ask Fernando before you add an LLM call.
-- The guard is `~/.copilot/hooks/guard.py`. Copilot runs it before each Bash, Edit, Write and `task_complete` call. If it denies a call, fix the cause. Do not work around it. It holds the `triage`, `subagent-wait` and `fresh-session` rules here too: print the triage block as reply text (not only in a tool call) before the first file edit.
-- In autopilot mode, put every deliverable the user asked for (answers, drafts, links, commands, tables) in full inside the `task_complete` summary. Do not rely on reply text written before it. The built-in `task_complete` text says that the user sees your prior reply text, so the summary must not repeat it. That is often false here: Copilot can show that text as hidden reasoning, or fold it away (github/copilot-cli#5664). The summary is always shown. The guard denies a `task_complete` once when it finds that the user saw no reply text and the summary is short or points at text "above". Then retry with the full deliverable in the summary.
-- `read_bash` runs no hook, so the guard cannot see it. In a sub-agent, keep each `read_bash` delay at 270 s or less, as the `subagent-wait` rule asks.
-- The worktree scripts are at `~/.claude/scripts/worktree-*.sh`. Use that path as written above. They read `COPILOT_AGENT_SESSION_ID`.
-- `~/.claude/scripts/capped_run.py` is installed here. Run heavy tests and builds through it, as "Tests and evals" says. Its log goes to `~/.claude/agent-metrics` only where that folder exists, and it does not exist here.
-- `CLAUDE_CODE_SESSION_ID` is not set here. Where the text above uses `${CLAUDE_CODE_SESSION_ID:0:8}` (to fork db names, ports and container names), use `${COPILOT_AGENT_SESSION_ID:0:8}`. Never use an empty value: two sessions would share one database.
-- A path `~/.claude/skills/<name>` in the text above is `~/.copilot/skills/<name>` here.
-- Only the skills in `~/.copilot/skills` are installed here. They come from the agent-config-work clone. A skill that the text above names, but that is not installed, does not exist. Do the work by hand.
-- Old comments and docstrings in your repos stay. The guard and the commit hook (`~/.claude/scripts/repo_check.py`, check `comment`) refuse a new one in a file you edit or stage. Do not strip the old ones. Only the owner of a repo sets `git config agent.comments allow`.
+- **Tools**: map Claude tools to Copilot (`task` for sub-agents; never `/delegate` or `&`; `git worktree add` for parallel writers; `worktree-setup.sh` + `cd` for worktrees; fresh sub-agent with only skill text + args for cold `/critic`, else say not cold; no `claude -p` or `codex`).
+- **Absent scripts**: `secret.py`, `self-merge.sh`, `critic_log.py`. Request secrets via harness (`request_secret`) or env var, never chat/Keychain; open PRs for human merge; report critic round count.
+- **Paths/env**: use `${COPILOT_AGENT_SESSION_ID:0:8}` (non-empty) for session forks, `~/.copilot/skills/<name>` for exported skills, and `~/.claude/scripts/` for `worktree-*.sh` and `capped_run.py`.
+- **Guard/LLM**: `~/.copilot/hooks/guard.py` guards Bash, Edit, Write, and `task_complete`; fix denies. Keep sub-agent `read_bash <= 270 s`. Follow each repo's LLM rule (or ask Fernando). Existing comments stay; `repo_check.py` `comment` blocks new ones at commit time.
+- **Autopilot**: put every deliverable the user asked for (answers, drafts, links, commands, tables) in full inside the `task_complete` summary. Do not rely on reply text written before it. (`github/copilot-cli#5664`)

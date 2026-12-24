@@ -11,7 +11,7 @@ same fields at the top level, not inside Claude Code's `hookSpecificOutput`.
 Copilot sends the Claude-style payload (`tool_name`, `tool_input`) when the hook
 is registered under the PascalCase event `PreToolUse` (copilot/hooks/guard.json).
 It sends no `transcript_path`: copilot_payload() adds the session's events.jsonl,
-so the rules that read the transcript (triage, fresh-session, runaway-session) hold there too.
+so the rules that read the transcript (fresh-session, runaway-session) hold there too.
 A Copilot sub-agent call carries `agent_id`, like Claude Code's.
 
 Rules (each one names the CLAUDE.md section it enforces):
@@ -33,17 +33,10 @@ Rules (each one names the CLAUDE.md section it enforces):
   destructive       git reset --hard, git clean -f, git checkout --, working-tree git restore,
                     git stash drop/clear, rm -rf on / or ~ -> ask             ("Safety")
   empty-var-path    rm/rsync/cp/mv on a path that starts with $VAR/ when VAR may be empty -> ask ("Safety")
-  em-dash / phrase  em dash, banned phrase or AI vocabulary (ai-vocab) in a commit, PR or issue text
-                                                                              ("How Fernando wants to be talked to")
   production-confirm  Bash that deploys to production (wrangler/fly deploy, vercel --prod, kubectl mutate)
                     or restarts/stops a remote service over ssh -> ask        ("Safety")
-  co-author         a Copilot co-author line in a commit message or PR
   unbounded-test    swift test/build, xcodebuild build/test or a make test target that does not go
                     through ~/.claude/scripts/capped_run.py                   ("Tests and evals")
-  triage            the main session changes a file (Edit, Write, MultiEdit, NotebookEdit) before it ever
-                    printed the triage block with ~/.claude/scripts/triage.py or as reply text; a block
-                    counts only with an Intent line that is not empty or a placeholder ("see prompt",
-                    "n/a", "same as request"); sub-agents are never gated     ("Task sizing")
   subagent-wait     a sub-agent Bash wait (until/while loop, sleep, wait, tail -f) in the foreground with a
                     timeout over 270 s (on Copilot: not mode async, initial_wait over 270). Sub-agent requests
                     use the 5 minute prompt cache, so a longer wait makes the next request write the whole
@@ -64,31 +57,16 @@ Rules (each one names the CLAUDE.md section it enforces):
                     argument the shell still expands ($F, $(...)) is judged as -A over the whole repo  ("Safety")
   fresh-session     the main session runs worktree-next.sh while its context is over 150k tokens: the next
                     task starts in a new session                              ("Branching", second task)
-  history-comment   a new code comment that quotes a chat instruction ("Fernando said never X", "as you asked",
-                    "per the user's request") in an Edit, MultiEdit or Write of a code file. Comments that
-                    record incidents (dates, metrics, "Fernando sets X") pass; .md and .txt are not read
-                    ("Scope", "Tests and evals")
   new-doc           a Write that creates a .md file in a git work tree, outside the session scratchpad,
                     ~/.claude, repo skill folders (.claude/skills/<name>/) and the repos/ and docs/ folders of a
                     Home Repo (git config agent.home true), in a turn whose user prompt
                     names no Markdown, doc or README                          ("How to work")
-  new-comment       an Edit, MultiEdit or Write of a code file in a git work tree (on Copilot: edit, create
-                    and apply_patch) that adds a comment or a Python docstring. The file after the edit is read
-                    whole, so a fragment inside a string or a block comment reads right.
-                    Kept and moved comments, shebang and encoding lines, tool directives (noqa, type: ignore,
-                    pragma, eslint-disable, ...), license headers, standalone external https:// URLs, the
-                    work-export markers and Swift MARK: pass.
-                    The git hook of repo_check.py (check comment) holds the same rule for Codex and a person.
-                    A repo opts out with git config agent.comments allow, which only Fernando sets: the reason
-                    goes in the commit message and a rule becomes a check   ("Scope", "Tests and evals")
   sudo              Bash that runs sudo, also behind env, command, xargs, bash -c and eval -> ask: Fernando
                     runs it                                                   ("After every task")
   base64            Bash that prints base64 text: base64 or openssl base64 as the last stage of a pipeline,
                     or piped only into head, tail, cat, tr, fold, cut or a grep that prints lines, also in a
                     heredoc a shell runs; with no decode flag, no output redirect and no -o/-out/--output
                                                                               ("Context window")
-  rewrite           a Write over an existing file of 200 lines or more that keeps 80% or more of its non-blank
-                    lines: Edit changes the lines that differ                 ("Scope")
   offload           on a production host only (git config agent.offload deny, set --global by Fernando): a Workflow
                     call, an Agent call with isolation "worktree" or "remote", a delegate_task with isolation
                     "worktree", a t3_thread_launch that makes a worktree, a create_threads batch of 3 or more,
@@ -125,16 +103,10 @@ Rules (each one names the CLAUDE.md section it enforces):
                     --virtual-time-budget or --dump-dom: bare headless Chrome hangs on SSE, WebSocket
                     and rAF pages; use a bounded CDP or Playwright screenshot script instead
 """
-import base64, collections, glob, importlib.util, json, os, posixpath, re, shlex, subprocess, sys, time
+import base64, glob, json, os, posixpath, re, shlex, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import agent_config
-
-def __getattr__(name):
-    if name in ("ALLOWED_COMMENT", "HEADER_COMMENT", "PROSE_WORDS", "allowed_comment"):
-        import comment_scan
-        return getattr(comment_scan, name)
-    raise AttributeError(name)
 
 
 HOME = os.path.expanduser("~")
@@ -151,11 +123,6 @@ def is_scratch_path(path):
     if absp == t3_root or absp.startswith(t3_root + os.sep):
         return True
     return bool(SCRATCH_REPO_RE.search(absp))
-BANNED_PHRASES = ("here's the kicker", "here's the thing", "plot twist", "let me break this down",
-                  "the bottom line", "make no mistake")
-AI_VOCAB = ("delve", "crucial", "comprehensive", "nuanced", "multifaceted", "furthermore", "moreover",
-            "pivotal", "tapestry", "foster", "intricate", "vibrant", "fundamental", "interplay")
-AI_VOCAB_RE = re.compile(r"\b(?:" + "|".join(AI_VOCAB) + r")\b", re.I)
 PROD_REMOTE_OP = re.compile(
     r"\b(?:launchctl\s+(?:kickstart|bootout|bootstrap|stop|unload|load)\b"
     r"|systemctl\s+(?:restart|stop|reload|start)\b"
@@ -690,36 +657,6 @@ OPAQUE = "\x04"
 TEMP_DIRS = ("tmp", "private/tmp", "var/tmp", "var/folders", "private/var/folders")
 
 
-_NAMED = r"(?:fernando|the reviewer)"
-_TOLD = r"(?:said|asked|requested|told|instructed|insisted|wants?|wanted|prefers?|preferred)"
-_ADVERB = r"(?:'s| has| had| have| just| also| explicitly| specifically| originally| previously)*"
-DIRECTIVE = re.compile(r"\b(?:never|always|must|not|don't|do not|no longer|stop|only)\b")
-HISTORY_PATTERNS = (
-    re.compile(rf"\b{_NAMED}{_ADVERB}\s+{_TOLD}\b"),
-    re.compile(rf"\b{_NAMED}\s+(?:does not|doesn't|did not|didn't|do not|don't)\s+want\b"),
-    re.compile(rf"\bper {_NAMED}\b"),
-    re.compile(rf"\brequested by {_NAMED}\b"),
-    re.compile(rf"\b{_NAMED}:\s"),
-    re.compile(rf"\b{_NAMED}'s\s+(?:request|instruction|instructions)\b"),
-    re.compile(rf"\b(?:per|at) {_NAMED}'s\s+(?:request|instruction|instructions|ask|feedback|review|comment|direction)\b"),
-    re.compile(r"\bas (?:you|fernando|the reviewer)\s+(?:requested|asked|instructed|said|wanted)\b"),
-    re.compile(r"\bas (?:requested|asked|instructed)(?:\s+by\b|\s*$|\s*[,.;:)\]]|\s+(?:in|on|during|earlier|before|above)\b)"),
-    re.compile(r"\b(?:per|at) (?:your|the user's|user's|the human's)\s+"
-               r"(?:request|instruction|instructions|ask|feedback|review|comment|direction)\b"),
-    re.compile(r"\byou (?:told|asked|said to) (?:me|us)\b"),
-    re.compile(r"\bthe user (?:asked|requested|told) (?:me|us)\s+to\b"),
-    re.compile(r"\bthe user (?:said|asked) (?:never|always)\b"),
-)
-HISTORY_MSG = ("history-comment: line {n} of {name} quotes a chat instruction ('{line}'). A comment states the rule or "
-               "the reason as a fact about the code (what breaks, what it protects), not who asked for it. Rewrite it "
-               "that way, or drop it, and put the history in the commit message. Incidents and metrics "
-               "stay fine.")
-NEW_COMMENT_MSG = ("new-comment: line {n} of {name} adds a {kind} ('{line}'){more}. Add no code comments and no "
-                   "docstrings: nothing checks them, and they can hide a workaround. Fix the root cause. Rename or "
-                   "restructure the code so that it needs no comment. Put the reason in the commit message. Turn a "
-                   "rule into a check: a test, a lint rule or a guard. Kept and moved comments, shebang lines, tool "
-                   "directives (noqa, type: ignore, eslint-disable), license headers and standalone external https:// "
-                   "URLs pass. Fernando sets git config agent.comments allow for a repo that needs comments.")
 COPILOT_TOOLS = {"bash": "Bash", "read": "Read", "view": "Read", "edit": "Edit", "create": "Write", "write": "Write",
                  "multiedit": "MultiEdit", "apply_patch": "Edit", "notebookedit": "NotebookEdit"}
 COPILOT_FIELDS = (("old_str", "old_string"), ("new_str", "new_string"), ("file_text", "content"))
@@ -751,199 +688,6 @@ ANTIGRAVITY_FIELDS = (
     ("TypeName", "subagent_type"),
 )
 USER_REQUEST_TAG = re.compile(r"<user_request>(.*?)</user_request>", re.S)
-PATCH_HEAD = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+?)\s*$")
-
-
-def history_hit(comment):
-    low = comment.lower().replace("’", "'")
-    for pat in HISTORY_PATTERNS:
-        m = pat.search(low)
-        if not m:
-            continue
-        if re.search(r":\s$", m.group(0)):
-            if not DIRECTIVE.search(low):
-                continue
-        return m.group(0)
-    return None
-
-
-def in_work_tree(path):
-    d = os.path.dirname(os.path.abspath(os.path.expanduser(path)))
-    while True:
-        if os.path.exists(os.path.join(d, ".git")):
-            return True
-        if d == os.path.dirname(d):
-            return False
-        d = os.path.dirname(d)
-
-
-UNSCANNED_TYPES = frozenset(("md", "markdown", "txt", "json", "csv", "tsv", "log", "lock", "rst", "png"))
-
-
-def scanner():
-    import comment_scan
-    return comment_scan
-
-
-def resolve(path, cwd):
-    p = os.path.expanduser(path or "")
-    return os.path.join(cwd, p) if cwd else p
-
-
-def splice(text, old, new, every=False):
-    if not old or old not in text:
-        return None
-    return text.replace(old, new) if every else text.replace(old, new, 1)
-
-
-def splice_lines(text, old, new):
-    got = splice(text, old + "\n", new + "\n" if new else "")
-    return got if got is not None else splice(text, old, new)
-
-
-def edit_pairs(tool, ti, existing):
-    if tool == "Write":
-        return [(existing or "", ti.get("content") or "")], False
-    if tool == "Edit":
-        edits = [ti]
-    elif tool == "MultiEdit":
-        edits = ti.get("edits") or []
-    else:
-        return [], False
-    fragments = [(e.get("old_string") or "", e.get("new_string") or "") for e in edits]
-    text = existing or ""
-    for e, (old, new) in zip(edits, fragments):
-        text = splice(text, old, new, bool(e.get("replace_all")))
-        if text is None:
-            return fragments, any(old for old, _ in fragments)
-    return [(existing or "", text)], False
-
-
-def patch_changes(ti):
-    out = []
-    for text in (v for v in ti.values() if isinstance(v, str) and "*** Begin Patch" in v):
-        cur = None
-        for line in text.splitlines():
-            head = PATCH_HEAD.match(line)
-            if head:
-                cur = {"path": head.group(2), "kind": head.group(1), "hunks": []}
-                out.append(cur)
-                if cur["kind"] != "Delete":
-                    cur["hunks"].append(([], []))
-            elif cur is None or cur["kind"] == "Delete" or line.startswith("*** "):
-                continue
-            elif line.startswith("@@"):
-                cur["hunks"].append(([], []))
-            else:
-                old, new = cur["hunks"][-1]
-                if not line.startswith("+"):
-                    old.append(line[1:])
-                if not line.startswith("-"):
-                    new.append(line[1:])
-    return out
-
-
-def patch_pairs(change, before):
-    hunks = [("\n".join(o), "\n".join(n)) for o, n in change["hunks"] if o or n]
-    text = before
-    for old, new in hunks:
-        text = splice_lines(text, old, new)
-        if text is None:
-            return hunks, any(old for old, _ in hunks)
-    return [(before, text)], False
-
-
-def patch_items(ti, cwd):
-    items = []
-    for change in patch_changes(ti):
-        path = resolve(change["path"], cwd)
-        items.append((path, comment_hits(path, *patch_pairs(change, existing_text(change["path"], cwd)))))
-    return items
-
-
-def comment_hits(path, pairs, partial=False):
-    if not path or path.rsplit(".", 1)[-1].lower() in UNSCANNED_TYPES:
-        return []
-    scan = scanner()
-    if not scan.language(path) or not in_work_tree(path):
-        return []
-    hits = [h for before, after in pairs for h in scan.added(after, before, path)]
-    return [h for h in hits if not (partial and h.kind == "docstring" and h.line == 1)]
-
-
-def comment_items(tool, ti, existing=None):
-    path = ti.get("file_path") or ""
-    return [(path, comment_hits(path, *edit_pairs(tool, ti, existing)))]
-
-
-def first_line(text):
-    return (text.strip().splitlines() or [""])[0]
-
-
-def history_decision(items):
-    for path, hits in items:
-        for h in hits:
-            if history_hit(h.text):
-                return decide("deny", HISTORY_MSG.format(n=h.line, name=os.path.basename(path),
-                                                         line=first_line(h.text)[:80]))
-    return None
-
-
-def comments_allowed(path):
-    value = cfg_get("comments", nearest_dir(os.path.dirname(os.path.abspath(os.path.expanduser(path)))))
-    return (value or "").strip().lower() == "allow"
-
-
-def new_comment_decision(items):
-    for path, hits in items:
-        bad = [h for h in hits if not h.allowed]
-        if bad and not comments_allowed(path):
-            more = f" and {len(bad) - 1} more" if len(bad) > 1 else ""
-            return decide("deny", NEW_COMMENT_MSG.format(n=bad[0].line, name=os.path.basename(path), kind=bad[0].kind,
-                                                         line=first_line(bad[0].text)[:60], more=more))
-    return None
-
-
-def check_comment_rules(items):
-    return history_decision(items) or new_comment_decision(items)
-
-
-def check_history_comment(tool, ti, existing=None):
-    return history_decision(comment_items(tool, ti, existing))
-
-
-def check_new_comment(tool, ti, existing=None):
-    return new_comment_decision(comment_items(tool, ti, existing))
-
-
-REWRITE_MIN_LINES = 200
-REWRITE_KEEP_SHARE = 0.8
-REWRITE_MSG = ("rewrite: this Write replaces {name} ({total} lines) and keeps {kept}% of its non-blank lines unchanged. "
-               "A whole-file rewrite hides the real change from the reviewer and costs more output. Use Edit for the "
-               "lines that change.")
-
-
-def check_rewrite(tool, ti, existing=None):
-    lines = (existing or "").splitlines()
-    if tool != "Write" or len(lines) < REWRITE_MIN_LINES:
-        return None
-    old = collections.Counter(l.rstrip() for l in lines if l.strip())
-    new = collections.Counter(l.rstrip() for l in (ti.get("content") or "").splitlines() if l.strip())
-    total = sum(old.values())
-    kept = sum(min(n, new[l]) for l, n in old.items())
-    if not total or kept / total < REWRITE_KEEP_SHARE:
-        return None
-    name = os.path.basename(ti.get("file_path") or "")
-    return decide("deny", REWRITE_MSG.format(name=name, total=len(lines), kept=round(100 * kept / total)))
-
-
-def existing_text(path, cwd=None):
-    try:
-        p = os.path.expanduser(path or "")
-        p = os.path.join(cwd, p) if cwd else p
-        return open(p, errors="replace").read() if os.path.isfile(p) else ""
-    except OSError:
-        return ""
 
 
 NEW_DOC_SUFFIX = re.compile(r"\.md$", re.I)
@@ -1576,22 +1320,6 @@ def config_write_key(rest):
     return pos[0] if writes and pos else None
 
 
-def check_text(text, where):
-    if re.search(r"co-authored-by:\s*(github )?copilot", text, re.I):
-        return decide("deny", f"co-author: the {where} credits Copilot. Use only the attribution lines "
-                              "Claude Code gives you.")
-    if "—" in text:
-        return decide("deny", f"em-dash: the {where} contains an em dash. Use a comma, a period or parentheses.")
-    low = text.lower().replace("’", "'")
-    for p in BANNED_PHRASES:
-        if p in low:
-            return decide("deny", f"words: the {where} contains the banned phrase '{p}'.")
-    m = AI_VOCAB_RE.search(text)
-    if m:
-        return decide("deny", f"ai-vocab: the {where} contains AI vocabulary '{m.group(0).lower()}'. Use a plain word.")
-    return None
-
-
 def subcmd_positionals(rest, val_flags):
     pos, skip = [], False
     for a in rest:
@@ -1949,86 +1677,6 @@ def check_pr_body(rest, cwd, heredocs):
     return decide("deny", PR_BODY_MSG.format(missing=", ".join(missing), how=how))
 
 
-def repo_check_module():
-    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "scripts", "repo_check.py")
-    spec = importlib.util.spec_from_file_location("repo_check", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def commit_hook_installed(repo):
-    hook = git(repo, "rev-parse", "--git-path", "hooks/pre-commit")
-    if hook:
-        try:
-            with open(os.path.join(repo, hook), errors="replace") as f:
-                if "agent-config-repo-hook" in f.read():
-                    return True
-        except OSError:
-            pass
-    return bool(git(repo, "config", "--local", "--get", "hook.agent-config-repo-check-pre-commit.command"))
-
-
-ADD_ALL_FLAGS = ("-A", "--all", "-u", "--update", "-a")
-
-
-def commit_scope(repo, commit_args, adds):
-    take_all = any(a == "--all" or re.fullmatch(r"-[a-zA-Z]*a[a-zA-Z]*", a) for a in commit_args if a.startswith("-"))
-    if not take_all and not adds:
-        return None
-    if take_all and not adds:
-        return "tracked"
-    specs = [a for rest in adds for a in rest if not a.startswith("-")]
-    flags = [a for rest in adds for a in rest if a.startswith("-")]
-    if not specs or "." in specs or any(f in ADD_ALL_FLAGS for f in flags):
-        return "everything"
-    return specs
-
-
-def commit_entries(rc, repo, commit_args, adds, cdir):
-    scan = rc.load("comment_scan", "hooks/comment_scan.py")
-    change = rc.Change(repo)
-    paths = {p: old for status, p, old, _ in change.files()}
-    scope = commit_scope(repo, commit_args, adds)
-    if scope is not None:
-        z = lambda *a: [x for x in (rc.git(repo, *a) or "").split("\0") if x]
-        tracked = z("diff", "--name-only", "-z", "--diff-filter=ACMR", "HEAD") if change.old != rc.EMPTY_TREE else []
-        untracked = z("ls-files", "-o", "--exclude-standard", "-z") if adds else []
-        found = tracked + untracked if scope != "tracked" else tracked
-        if isinstance(scope, list):
-            wanted = [os.path.relpath(os.path.realpath(os.path.join(cdir, a)), os.path.realpath(repo)) for a in scope]
-            found = [p for p in found if any(p == w or p.startswith(w.rstrip("/") + "/") for w in wanted)]
-        for p in found:
-            paths.setdefault(p, p)
-    entries = []
-    for p, old_path in sorted(paths.items()):
-        if not scan.language(p):
-            continue
-        old = rc.text_of(rc.git(repo, "show", f"{change.old}:{old_path}", binary=True)) or ""
-        try:
-            with open(os.path.join(repo, p), "rb") as f:
-                new = rc.text_of(f.read())
-        except OSError:
-            continue
-        entries.append((p, old, new))
-    return entries
-
-
-def commit_comment_decision(cdir, commit_args, adds):
-    top = git(cdir, "rev-parse", "--show-toplevel")
-    if not top:
-        return None
-    rc = repo_check_module()
-    if rc.in_progress(top) or commit_hook_installed(top):
-        return None
-    problems = rc.comment_report(top, commit_entries(rc, top, commit_args, adds, cdir))
-    if not problems:
-        return None
-    return decide("deny", "new-comment: this git commit adds code comments or docstrings, and no commit hook guards this "
-                          "repo, so the guard checks it. `repo-hooks.sh status` says why. "
-                          + " ".join(problems[:3]))
-
-
 PATH_VAR_REF = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
 DEFAULT_HEAD_CMD = re.compile(
     r"^git(?:\s+-C\s+([^\s;|&`$()]+))?\s+(?:"
@@ -2264,7 +1912,6 @@ def check_chrome_headless_screenshot(toks, env_vars, body=""):
 def check_bash(cmd, cwd, transcript_path=None):
     cwd = cwd or os.getcwd()
     states = {}
-    adds = []
     env_vars = {}
     default_ref_vars = {}
     unlinked_paths = set()
@@ -2341,15 +1988,7 @@ def check_bash(cmd, cwd, transcript_path=None):
                 return decide("deny", "no-verify: never skip hooks. Fix what the hook reports.")
             if sub == "commit" and any(re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in rest):
                 return decide("deny", "no-verify: git commit -n skips hooks. Fix what the hook reports.")
-            if sub == "commit":
-                r = check_text(cmd, "commit message")
-                if r:
-                    return r
-                r = commit_comment_decision(state(cdir)[0], rest, adds)
-                if r:
-                    return r
             if sub in ("add", "stage"):
-                adds.append(rest)
                 found, dynamic = staged_secrets(state(cdir)[0], rest, "`" in body and add_has_backtick(body))
                 if found:
                     return decide("deny", (STAGE_DYNAMIC_MSG if dynamic else STAGE_MSG).format(files=", ".join(found)))
@@ -2416,10 +2055,6 @@ def check_bash(cmd, cwd, transcript_path=None):
             op = production_op(toks, heredocs)
             if op:
                 first_ask = first_ask or decide("ask", f"production-confirm: {op} touches production. Confirm with Fernando.")
-            if toks and toks[0] == "gh" and len(toks) > 2 and toks[1] in ("pr", "issue") and toks[2] in ("create", "edit", "comment"):
-                r = check_text(cmd, "PR text" if toks[1] == "pr" else "issue text")
-                if r:
-                    return r
             if toks and toks[0] == "gh" and "create" in toks and gh_words(toks)[:2] == ["pr", "create"]:
                 rest_pr = toks[toks.index("create") + 1:]
                 try:
@@ -2461,11 +2096,6 @@ def check_bash(cmd, cwd, transcript_path=None):
     return None
 
 
-TRIAGE_SIZE = re.compile(r"^\W*Size:(?![^\n]*small\s*\|\s*medium\s*\|\s*large)\W*(small|medium|large)\b", re.I | re.M)
-TRIAGE_OTHER = re.compile(r"^\W*(Tests|Agents|Branch|End)\W*:", re.I | re.M)
-TRIAGE_INTENT = re.compile(r"^\W*Intent\W*:(.*)$", re.I | re.M)
-TRIAGE_END = re.compile(r"^\W*End\W*:(.*)$", re.I | re.M)
-END_PLACEHOLDER = re.compile(r"<.*|tbd|todo|n/?a|none|see prompt|same as above|done\?", re.I)
 SOLO_RISKY_PATH = re.compile(
     r"(?:^|/)migrations/|\.sql$"
     r"|(?:^|/)deploy/|(?:^|/)(?:Dockerfile|docker-compose[^/]*|fly\.toml|wrangler\.toml|vercel\.json)$"
@@ -2695,173 +2325,11 @@ def check_parallel_isolation(p):
         return decide("deny", "parallel-isolation: parallel or tournament builders must set isolation='worktree' "
                               "(or use a worktree-child.sh --variant checkout in a Home Repo) so writers do not collide.")
     return None
-INTENT_MIN_WORDS = 3
-INTENT_PLACEHOLDER = re.compile(
-    r"<.*"
-    r"|(?:(?:same|identical) (?:as|to)|copy of|repeat of|see|refer to|per|as (?:in|per))(?: the)?"
-    r"(?: user['’]?s?| original| above)?"
-    r"(?: (?:request|prompt|ask|task|message|brief|issue|ticket|description|instructions?|above|title))?(?: above)?"
-    r"|as (?:asked|requested|above|stated|described|given|told|discussed)(?: (?:above|before|earlier))?"
-    r"|(?:the )?(?:user )?(?:request|prompt|task|ask) in (?:my|your|the agent['’]?s) own words.*", re.I)
-INTENT_RULE = ("Intent must say the request in your own words, one or two sentences, at least "
-               f"{INTENT_MIN_WORDS} words; an empty or placeholder Intent ('see prompt', 'n/a', 'same as request', "
-               "the template '<...>') is not an Intent")
-TRIAGE_DENIES = 2
-TRIAGE_POLLS = tuple(w * float(os.environ.get("GUARD_TRIAGE_WAIT") or 1) for w in (0.15, 0.15, 0.1))
-TRIAGE_CMD = "python3 ~/.claude/scripts/triage.py"
-TRIAGE_MSG = ("triage: no triage block with an Intent line was printed in this session before the first file change. "
-              f"Print it now, then retry this same call: {TRIAGE_CMD} 'Intent: <the request in your own words, one "
-              "or two sentences>' 'Size: small|medium|large, why' 'Tests: which tests run, "
-              "and why' 'Agents: solo or fan-out, and why' 'Branch: <branch> in <worktree path>' "
-              f"'End: <where the task stops>'. {INTENT_RULE}. Rule: AGENTS.md 'Task sizing'.")
-TRIAGE_MSG_COPILOT = ("triage: no triage block with an Intent line was printed in this session before the first file "
-                      "change. Print it now as plain text in your reply, six lines, then retry this same call: Intent: "
-                      "<the request in your own words, one or two sentences> / Size: small|medium|large, "
-                      "why / Tests: which tests run, and why / Agents: solo or fan-out, and why / Branch: <branch> in "
-                      f"<worktree path> / End: <where the task stops>. {INTENT_RULE}. Rule: AGENTS.md 'Task sizing'.")
 
 
-TRIAGE_EXEMPT = re.compile(r"/claude-\d+/[^\n]*/scratchpad/|/\.claude/projects/[^/]+/memory/")
-
-
-def intent_ok(value):
-    words = re.sub(r"[`*_\"\s]+", " ", value).strip(" .:;,!-'").lower()
-    return len(words.split()) >= INTENT_MIN_WORDS and not INTENT_PLACEHOLDER.fullmatch(words)
-
-
-def end_ok(value):
-    clean = re.sub(r"[`*_\"\s]+", " ", value).strip(" .:;,!-'").lower()
-    return bool(clean) and not END_PLACEHOLDER.fullmatch(clean)
-
-
-def triage_problems(text):
-    out = []
-    intents = TRIAGE_INTENT.findall(text)
-    if not intents:
-        out.append("no Intent line. " + INTENT_RULE)
-    elif not any(intent_ok(v) for v in intents):
-        out.append(INTENT_RULE)
-    if not TRIAGE_SIZE.search(text):
-        out.append("Size must say small, medium or large (the template 'small | medium | large' is not a size)")
-    if len({m.lower() for m in TRIAGE_OTHER.findall(text)}) < 3:
-        out.append("want at least three of the Tests, Agents, Branch and End lines")
-    ends = TRIAGE_END.findall(text)
-    if ends and not any(end_ok(v) for v in ends):
-        out.append("End must state a concrete stop point, not a placeholder (tbd, n/a, none, <...>)")
-    return out
-
-
-def is_triage(text):
-    return not triage_problems(text)
-
-
-TRIAGE_HEAD = 8 << 20
-COPILOT_TEXT_EVENTS = (b'{"type":"assistant.message"', b'{"type":"session.compaction_complete"')
-
-
-def copilot_line_has_triage(line):
-    try:
-        d = json.loads(line)
-    except ValueError:
-        return False
-    data = d.get("data") if isinstance(d, dict) else None
-    if not isinstance(data, dict) or d.get("agentId"):
-        return False
-    if d.get("type") == "assistant.message" and not visible(data) and has_narration(data):
-        return True
-    text = data.get("content") if d.get("type") == "assistant.message" else data.get("summaryContent")
-    return isinstance(text, str) and is_triage(text)
-
-
-def transcript_has_triage(path, lo=0):
-    import mmap
-    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
-        size = len(m)
-        split = min(size, lo + TRIAGE_HEAD)
-
-        def hit(i):
-            start = m.rfind(b"\n", 0, i) + 1
-            stop = m.find(b"\n", i)
-            stop = size if stop < 0 else stop
-            head = m[start:min(stop, start + 700)]
-            if head.startswith(COPILOT_TEXT_EVENTS):
-                return start, stop, copilot_line_has_triage(m[start:stop])
-            if b'"type":"PLANNER_RESPONSE"' in head or b'"type": "PLANNER_RESPONSE"' in head:
-                try:
-                    d = json.loads(m[start:stop])
-                except ValueError:
-                    return start, stop, False
-                text = d.get("content") if isinstance(d, dict) and d.get("type") == "PLANNER_RESPONSE" else None
-                return start, stop, isinstance(text, str) and is_triage(text)
-            if head.startswith(b'{"type":"api-') or b'"isSidechain":true' in head or (
-                    b'"role":"user"' in head and b"This session is being continued" not in head):
-                return start, stop, False
-            line = m[start:stop]
-            summary = b'"isCompactSummary":true' in line
-            if b'"isSidechain":true' in line or not (summary or b'"role":"assistant"' in line):
-                return start, stop, False
-            try:
-                blocks = json.loads(line)["message"]["content"]
-            except (ValueError, KeyError, TypeError):
-                return start, stop, False
-            if isinstance(blocks, str):
-                blocks = [{"type": "text", "text": blocks}] if summary else []
-            return start, stop, isinstance(blocks, list) and any(
-                isinstance(b, dict) and b.get("type") == "text" and is_triage(b.get("text") or "") for b in blocks)
-
-        for needle in (b"Size:", b'"content":""'):
-            pos = lo
-            while (i := m.find(needle, pos, split)) >= 0:
-                _, pos, found = hit(i)
-                if found:
-                    return True, size
-            end = size
-            while (i := m.rfind(needle, split, end)) >= 0:
-                end, _, found = hit(i)
-                if found:
-                    return True, size
-        return False, size
-
-
-def triage_marker(sid):
+def task_complete_marker(sid):
     base = os.environ.get("GUARD_TRIAGE_DIR") or os.path.join(HOME, ".local", "state", "agent-triage")
     return os.path.join(base, "claude-triage-" + re.sub(r"[^\w.-]", "_", str(sid))[:80])
-
-
-def check_triage(p, paths=None, copilot=False):
-    sid, tp = p.get("session_id"), p.get("transcript_path")
-    if not sid or not tp or p.get("agent_id"):
-        return None
-    if paths is None:
-        ti = p.get("tool_input") or {}
-        paths = [str(ti.get("file_path") or ti.get("notebook_path") or "")]
-    paths = [q for q in paths if not TRIAGE_EXEMPT.search(q)]
-    if not paths:
-        return None
-    base = triage_marker(sid)
-    if os.path.exists(base + ".printed") or os.path.exists(base + ".found") or not os.path.isfile(tp):
-        return None
-    if not any(repo_state(q)[0] for q in paths):
-        return None
-    found, size = transcript_has_triage(tp)
-    for wait in TRIAGE_POLLS:
-        if found:
-            break
-        time.sleep(wait)
-        found, size = transcript_has_triage(tp, size)
-    if found:
-        os.makedirs(os.path.dirname(base), exist_ok=True)
-        open(base + ".found", "w").close()
-        return None
-    os.makedirs(os.path.dirname(base), exist_ok=True)
-    for n in range(1, TRIAGE_DENIES + 1):
-        try:
-            os.close(os.open(f"{base}.deny-{n}", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-        except FileExistsError:
-            continue
-        return decide("deny", TRIAGE_MSG_COPILOT if copilot else TRIAGE_MSG)
-    open(base + ".found", "w").close()
-    return None
 
 
 SUBAGENT_WAIT_MS = 270000
@@ -3007,7 +2475,7 @@ def check_task_complete(p):
     key = events[at][2].get("interactionId") or (events[start][1] if start is not None else None)
     if not key:
         return None
-    marker = triage_marker(sid) + ".task-complete-" + re.sub(r"[^\w.-]", "_", str(key))[:80]
+    marker = task_complete_marker(sid) + ".task-complete-" + re.sub(r"[^\w.-]", "_", str(key))[:80]
     try:
         os.makedirs(os.path.dirname(marker), exist_ok=True)
         os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
@@ -3594,9 +3062,8 @@ def copilot_payload(p):
 def for_copilot(r):
     out = dict(r["hookSpecificOutput"])
     out.pop("hookEventName", None)
-    reason = out["permissionDecisionReason"].replace("CLAUDE.md 'Branching'", "the 'Branching' section of your instructions")
-    out["permissionDecisionReason"] = reason.replace("Use only the attribution lines Claude Code gives you.",
-                                                     "Add no Co-authored-by line for Copilot.")
+    out["permissionDecisionReason"] = out["permissionDecisionReason"].replace(
+        "CLAUDE.md 'Branching'", "the 'Branching' section of your instructions")
     return out
 
 
@@ -3678,7 +3145,6 @@ def for_antigravity(r):
         return {"decision": "allow"}
     out = r["hookSpecificOutput"]
     reason = out["permissionDecisionReason"].replace("CLAUDE.md 'Branching'", "the 'Branching' section of your instructions")
-    reason = reason.replace("Use only the attribution lines Claude Code gives you.", "Add no Co-authored-by line.")
     return {"decision": out["permissionDecision"], "reason": reason}
 
 
@@ -3900,17 +3366,8 @@ def main(argv=None):
             hit = next(((q, d) for q, d in ((q, check_edit(q, cwd) or check_home_child(q, p, copilot)) for q in paths)
                         if d), None)
             r = hit and hit[1]
-            if not r and path:
-                before = existing_text(path, cwd)
-                full = dict(ti, file_path=resolve(path, cwd))
-                r = check_comment_rules(comment_items(tool, full, before)) or check_rewrite(tool, full, before)
-            elif not r and not named:
-                r = check_comment_rules(patch_items(ti, cwd))
             if not r:
                 r = check_new_doc(tool, path, p, cwd)
-            if not r:
-                r = check_triage(p, [os.path.join(cwd or "", os.path.expanduser(q)) for q in paths] if (copilot or antigravity) else None,
-                                 copilot)
             if hit:
                 where = os.path.dirname(os.path.join(cwd or "", hit[0]))
                 while where and not os.path.isdir(where):

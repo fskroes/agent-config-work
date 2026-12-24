@@ -6,7 +6,7 @@ Usage:
   repo_check.py pre-commit [--repo DIR]
 
 commit-msg stops a message with:
-  em-dash, words, ai-vocab, co-author   the guard's own checks (claude/hooks/guard.py check_text)
+  em-dash, co-author  an em dash or Copilot Co-authored-by line in the commit message
   no-test     the staged change adds a new function or method definition with a body (Python, JS and
               TS, Swift, Go, Rust, Kotlin) in a code file, and no test, eval or verify path.
               Exempt: a line `No-test: <reason>` in the body of the message. A change inside an existing
@@ -60,7 +60,7 @@ pre-commit stops:
               that adds a code comment or a Python docstring, against the same file in HEAD. A kept or moved
               comment, a shebang or encoding line, a tool directive (noqa, type: ignore, eslint-disable),
               a license header and a standalone external https:// URL pass. Exempt: git config agent.comments allow (old name claude.comments),
-              which only Fernando sets. The same rule as the guard rule new-comment, for Codex and a person.
+              which only Fernando sets. Enforced at commit time for every agent and every person.
   skill-history  a staged skills/<name>/SKILL.md that adds a sentence (it may wrap over lines) with a date
               (YYYY-MM-DD) and, within 40 characters of it, a decision word: decided, decision, approved,
               approval, agreed, chose, choice, reversed, reverses, reversal, retired, switched, "set this on",
@@ -114,6 +114,7 @@ SUPPRESSION_LINE = re.compile(r"^[ \t]*suppression:[ \t]*\S.*\S", re.I | re.M)
 TEMP_DIR_LINE = re.compile(r"^[ \t]*temp-dir:[ \t]*\S.*\S", re.I | re.M)
 CHROME_CLONE_LINE = re.compile(r"^[ \t]*chrome-clone:[ \t]*\S.*\S", re.I | re.M)
 HARNESS_OVERRIDE_LINE = re.compile(r"^[ \t]*harness-override:[ \t]*\S.*\S", re.I | re.M)
+COPILOT_COAUTHOR_RE = re.compile(r"co-authored-by:\s*(github )?copilot", re.I)
 SCISSORS = re.compile(r"^# -+ >8 -+$", re.M)
 SKILL_FILE = re.compile(r"(?:^|/)skills/[^/]+/SKILL\.md$")
 DATE = r"(?<![\w/.-])\d{4}-\d{2}-\d{2}(?![\w/:-]|\.\w)"
@@ -159,10 +160,6 @@ def load(name, rel):
         spec.loader.exec_module(mod)
         _modules[name] = mod
     return _modules[name]
-
-
-def guard():
-    return load("guard", "hooks/guard.py")
 
 
 def enabled(check):
@@ -353,16 +350,17 @@ def clean_message(text):
 def message_problems(text):
     if not enabled("message"):
         return []
-    g = guard()
     seen, out = set(), []
     for n, line in enumerate(text.splitlines(), 1):
-        decision = g.check_text(line, "commit message")
-        if not decision:
-            continue
-        reason = decision["hookSpecificOutput"]["permissionDecisionReason"].replace("[guard] ", "", 1)
-        if reason not in seen:
-            seen.add(reason)
-            out.append(f"{reason} (line {n})")
+        reasons = []
+        if COPILOT_COAUTHOR_RE.search(line):
+            reasons.append("co-author: the commit message credits Copilot. Add no Co-authored-by line for Copilot.")
+        if "\u2014" in line:
+            reasons.append("em-dash: the commit message contains an em dash. Use a comma, a period or parentheses.")
+        for reason in reasons:
+            if reason not in seen:
+                seen.add(reason)
+                out.append(f"{reason} (line {n})")
     return out
 
 
