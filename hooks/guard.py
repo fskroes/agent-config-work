@@ -71,7 +71,8 @@ Rules (each one names the CLAUDE.md section it enforces):
                     call, an Agent call with isolation "worktree" or "remote", a delegate_task with isolation
                     "worktree", a t3_thread_launch that makes a worktree, a create_threads batch of 3 or more,
                     or worktree-child.sh --variant. Calls aimed at another T3 environment pass. The message names
-                    the cloud routine alternative (RemoteTrigger). git config agent.offload allow in a repo lifts
+                    the cloud-agnostic routine path (services/routines/cli.py, with RemoteTrigger as one optional
+                    target). git config agent.offload allow in a repo lifts
                     it there; Fernando sets both values, never an agent. Free disk and the number of live worktrees are not read: parallel calls
                     in one message would all pass a count taken before any of them starts
   pr-body           gh pr create with no body or with --fill, or a body that does not say how it was tested
@@ -2732,13 +2733,12 @@ WORKTREE_VARIANT = re.compile(r"(^|[;&|(\n])\s*(\w+=\S*\s+)*(env\s+)?((ba|z)?sh\
                               re.M)
 OFFLOAD_MSG = ("offload: {what} is heavy agent work, and this machine is a production host (git config "
                "agent.offload deny): worktrees fill its disk and builders compete with production for RAM. "
-               "Run it in the cloud instead: "
-               "RemoteTrigger action create (body: name, enabled false, clear_mcp_connections true, job_config.ccr = "
-               "environment_id env_01KjEkVJ78E6ZbUbLSWCUhGw, events = one user message with the unit prompt, session_context = "
-               "sources [git_repository url of the repo], allowed_tools, model), then action run with the returned id, "
-               "then action get_run_log with the session_id. The VM is Linux, 4 CPU, 15 GB RAM, 60 GB disk; it clones "
-               "the repo in 2 s and the builder pushes a branch. Exact body and limits: ~/.claude/skills/large-task/SKILL.md, "
-               "section 'Offload from a production host'. Work that needs macOS builds or local secrets runs one builder at a time "
+               "Run it via a cloud-agnostic routine instead: define a routine-v1 spec and check/generate/run on any "
+               "eligible Linux or cloud target (systemd, cron, github-actions, k8s-cronjob, container, or optional "
+               "claude-routine) with `python3 services/routines/cli.py place|generate|run <spec>`. "
+               "Claude Cloud RemoteTrigger (create, run, get_run_log) is one optional target, never a dependency. "
+               "Details: ~/.claude/skills/large-task/SKILL.md, section 'Offload from a production host'. "
+               "Work that needs macOS builds or local secrets runs one builder at a time "
                "in your own session worktree. Fernando lifts this for a repo with: git config agent.offload allow."
                )
 
