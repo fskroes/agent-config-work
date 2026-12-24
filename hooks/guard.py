@@ -31,7 +31,7 @@ Rules (each one names the CLAUDE.md section it enforces):
   self-merge-config git config writes to the self-merge keys, or an edit of a git config
                     file: Fernando sets what may merge without a human merge ("Branching")
   destructive       git reset --hard, git clean -f, git checkout --, working-tree git restore,
-                    git stash drop/clear, rm -rf on / or ~ -> ask             ("Safety")
+                    git stash drop (except same-session worktree stash) / clear, rm -rf on / or ~ -> ask ("Safety")
   empty-var-path    rm/rsync/cp/mv on a path that starts with $VAR/ when VAR may be empty -> ask ("Safety")
   production-confirm  Bash that deploys to production (wrangler/fly deploy, vercel --prod, kubectl mutate)
                     or restarts/stops a remote service over ssh -> ask        ("Safety")
@@ -1275,6 +1275,143 @@ def stash_destructive_op(rest):
     return f"git stash {rest[0]}"
 
 
+def stash_creates_entry(rest):
+    if any(a in ("-h", "--help") for a in rest):
+        return False
+    if not rest:
+        return True
+    first = rest[0]
+    if first in ("push", "save", "store"):
+        return True
+    return first.startswith("-")
+
+
+def stash_same_cmd_push_unconditional(rest):
+    if any(a in ("-h", "--help") for a in rest):
+        return None
+    i = 0
+    if rest and rest[0] in ("push", "save"):
+        is_save = rest[0] == "save"
+        i = 1
+    else:
+        is_save = False
+    inc_untracked = False
+    saw_save_msg = False
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            return None
+        if a in ("-q", "--quiet", "-k", "--keep-index", "--no-keep-index"):
+            i += 1
+        elif a in ("-u", "--include-untracked", "-a", "--all"):
+            inc_untracked = True
+            i += 1
+        elif a in ("-m", "--message"):
+            if i + 1 >= len(rest):
+                return None
+            i += 2
+        elif a.startswith("--message="):
+            i += 1
+        elif a.startswith("-") and not a.startswith("--") and len(a) > 1:
+            j = 1
+            while j < len(a):
+                ch = a[j]
+                if ch in ("q", "k"):
+                    j += 1
+                elif ch in ("u", "a"):
+                    inc_untracked = True
+                    j += 1
+                elif ch == "m":
+                    if j + 1 == len(a):
+                        if i + 1 >= len(rest):
+                            return None
+                        i += 1
+                    break
+                else:
+                    return None
+            i += 1
+        elif is_save and not a.startswith("-") and not saw_save_msg:
+            saw_save_msg = True
+            i += 1
+        else:
+            return None
+    return inc_untracked
+
+
+def stash_drop_target(rest, env_vars):
+    pos = []
+    end_opts = False
+    for a in rest[1:]:
+        if not end_opts and a == "--":
+            end_opts = True
+            continue
+        if not end_opts and a in ("-q", "--quiet"):
+            continue
+        if not end_opts and a.startswith("-"):
+            return None
+        pos.append(a)
+    if len(pos) > 1:
+        return None
+    ref = expand_path_vars(pos[0], env_vars) if pos else "stash@{0}"
+    if "$" in ref or "`" in ref:
+        return None
+    if re.fullmatch(r"\d+", ref):
+        return f"stash@{{{ref}}}"
+    if re.fullmatch(r"stash@\{\d+\}", ref):
+        return ref
+    return None
+
+
+def transcript_created_stash(tp):
+    if not tp or not os.path.isfile(tp):
+        return False
+    try:
+        cmds = transcript_bash_commands(tp)
+    except OSError:
+        return False
+    for c in cmds:
+        if "stash" not in c:
+            continue
+        body, _ = split_heredocs(c)
+        for raw_toks in raw_segments(body):
+            for toks in unwrap(raw_toks, 0):
+                sub, rest, _ = strip_git(toks)
+                if sub == "stash" and stash_creates_entry(rest):
+                    return True
+    return False
+
+
+def stash_ref_on_branch(d, ref, branch):
+    msg = (git(d, "log", "-g", "-n", "1", "--format=%gs", ref) or "").strip()
+    return msg.startswith(f"On {branch}:") or msg.startswith(f"WIP on {branch}:")
+
+
+def is_safe_session_stash_drop(d, rest, env_vars, in_repo, shared, same_cmd_stash, transcript_path):
+    if not in_repo or shared:
+        return False
+    ref = stash_drop_target(rest, env_vars)
+    if not ref:
+        return False
+    _, _, common, _ = repo_info(d)
+    if not common:
+        return False
+    branch = (git(d, "rev-parse", "--abbrev-ref", "HEAD") or "").strip()
+    if not branch or branch == "HEAD" or branch in MAIN:
+        return False
+    real_common = os.path.realpath(common)
+    stack = same_cmd_stash.get(real_common)
+    if ref == "stash@{0}" and stack:
+        inc_untracked = stack[-1]
+        dirty_args = ("status", "--porcelain") if inc_untracked else ("status", "--porcelain", "-uno")
+        has_changes = bool((git(d, *dirty_args) or "").strip())
+        if has_changes:
+            stack.pop()
+            return True
+    if not transcript_created_stash(transcript_path):
+        return False
+    return stash_ref_on_branch(d, ref, branch)
+
+
 def gh_words(toks):
     out, skip = [], False
     for a in toks[1:]:
@@ -1920,6 +2057,7 @@ def check_bash(cmd, cwd, transcript_path=None):
     last_sub_var = None
     first_ask = None
     switched_branch = {}
+    same_cmd_stash = {}
 
     def state(d):
         if d:
@@ -1947,6 +2085,8 @@ def check_bash(cmd, cwd, transcript_path=None):
     if printed:
         return decide("deny", ENCODED_MSG)
     for before, raw_toks, after in raw_segments(body, seps=True):
+        if before not in ("", "&&"):
+            same_cmd_stash.clear()
         if last_sub_var is not None:
             if before == ")":
                 default_ref_vars.pop(last_sub_var, None)
@@ -2042,9 +2182,26 @@ def check_bash(cmd, cwd, transcript_path=None):
             if sub == "restore" and restore_discards_worktree(rest):
                 first_ask = first_ask or decide("ask", "destructive: git restore discards uncommitted working-tree changes. Confirm with Fernando.")
             if sub == "stash":
+                d_st, (in_repo_st, _, shared_st) = state(cdir)
                 stash_op = stash_destructive_op(rest)
-                if stash_op:
+                if stash_op == "git stash clear":
+                    same_cmd_stash.clear()
                     first_ask = first_ask or decide("ask", f"destructive: {stash_op} permanently deletes stashed work. Confirm with Fernando.")
+                elif stash_op == "git stash drop":
+                    if not is_safe_session_stash_drop(d_st, rest, env_vars, in_repo_st, shared_st, same_cmd_stash, transcript_path):
+                        first_ask = first_ask or decide("ask", f"destructive: {stash_op} permanently deletes stashed work. Confirm with Fernando.")
+                elif rest and rest[0] == "pop":
+                    _, _, common_st, _ = repo_info(d_st)
+                    if common_st:
+                        stack = same_cmd_stash.get(os.path.realpath(common_st))
+                        if stack:
+                            stack.pop()
+                elif stash_creates_entry(rest):
+                    inc_u = stash_same_cmd_push_unconditional(rest)
+                    if inc_u is not None:
+                        _, _, common_st, _ = repo_info(d_st)
+                        if common_st:
+                            same_cmd_stash.setdefault(os.path.realpath(common_st), []).append(inc_u)
             if sub == "reset" and "--hard" in rest:
                 first_ask = first_ask or decide("ask", "destructive: git reset --hard drops uncommitted work. Confirm with Fernando.")
             if sub == "clean" and any(re.match(r"^-[a-zA-Z]*f", a) or a == "--force" for a in rest):

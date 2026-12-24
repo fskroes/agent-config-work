@@ -77,4 +77,4 @@ python3 ~/.claude/agent-metrics/critic_log.py count --task <slug> --unit <unit> 
 5. **A second Claude critic.** Every UI round adds a second critic (`model: "opus"` and `effort: "medium"`, never a fork). It gets screenshots only, never code. Log `--kind claude-alt`. No Codex critic runs in a UI round.
 6. **Taste gate.** After the first PASS of a UI unit, stop before the unit ships. Show before/after screenshots and ask Fernando for one sentence of direction for the rubric.
 
-**Solo (no fan-out) is the rule for:** small tasks, most medium tasks, conversational answers, and single-context investigation.
+**Solo (no fan-out) is the rule for:** small tasks, most medium tasks, Q&A, and single-context checks.

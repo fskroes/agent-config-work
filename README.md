@@ -53,6 +53,7 @@ flowchart LR
 | Guard hook (`hooks/`) | Runs before each Bash, Edit, Write and `task_complete` call. Refuses an edit in the shared checkout, a plain push to `main`, a force push without lease, `--no-verify`, and staging a secret file. Refuses once a `task_complete` whose answer never reached the screen, so the agent puts it in the summary. Asks before `git reset --hard`, `git clean -f` and `rm -rf`. |
 | Worktree scripts (`scripts/worktree-*.sh`) | Give each agent session its own git worktree and branch, so parallel sessions never edit the same files. |
 | Status check (`scripts/agent-config-status.sh`) | Compare installed version, local clone HEAD, and `origin/main` in one line. |
+| Sandbox smoke test (`scripts/sandbox-smoke.sh`) | Run the 6-step OS sandbox checklist and `/delegate` / `&` probe, printing one JSON verdict and candidate `work-settings.json` keys. |
 | Commit hooks (`scripts/repo_check.py`, `scripts/repo-hooks.sh`) | The same commit rules for every agent and every person, in each repo under `~/dev`. |
 | Review policy (`REVIEW.md`, `scripts/review_policy.py`) | Deterministic PR risk tiers and human-gated path classifier. |
 | Skills (`skills/`) | `large-task`, `critic`, `verify-examples`, `background-job`, `show-me`, `reframe`. |
@@ -97,7 +98,13 @@ git pull --ff-only && ./install.sh
 
 ## Optional OS sandbox test checklist (work laptop)
 
-`work-settings.json` ships no OS sandbox keys yet because Copilot CLI sandbox flags and settings must be verified on a laptop where `copilot` is installed. Before adding sandbox keys to `~/.copilot/settings.json` or promoting them to `work-settings.json`, run a single-session smoke test on the work laptop:
+`work-settings.json` ships no OS sandbox keys yet because Copilot CLI sandbox flags and settings must be verified on a laptop where `copilot` is installed. Before adding sandbox keys to `~/.copilot/settings.json` or promoting them to `work-settings.json`, run the smoke test script on the work laptop:
+
+```bash
+bash ~/.claude/scripts/sandbox-smoke.sh --repo ~/dev/<your-repo>
+```
+
+It prints one JSON verdict plus `candidate_work_settings` and checks all 6 items below, plus whether the installed Copilot CLI supports `/delegate` and background `&`:
 
 1. Check the installed Copilot CLI version and supported sandbox flags or settings keys (`copilot --help` and release notes).
 2. Confirm writes outside the working directory fail (`touch ../sandbox-escape-test` fails with permission denied).

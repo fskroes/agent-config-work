@@ -111,7 +111,7 @@ WSET="$REPO/work-settings.json"
 RENDER="$HOME/.local/share/agent-config-work/rendered"
 
 for f in copilot-instructions.md work-settings.json hooks/guard.json hooks/guard.py hooks/agent_config.py \
-         hooks/comment_scan.py hooks/fresh_session.py scripts/agent-config.sh scripts/agent-config-status.sh scripts/repo_check.py scripts/repo-hooks.sh; do
+         hooks/comment_scan.py hooks/fresh_session.py scripts/agent-config.sh scripts/agent-config-status.sh scripts/repo_check.py scripts/repo-hooks.sh scripts/sandbox-smoke.sh; do
   [[ -f "$REPO/$f" ]] || { echo "  STOP: missing in this export: $f" >&2; exit 1; }
 done
 if [[ -z "${AGENT_CONFIG_WORK_LOCKED:-}" && -z "${AGENT_CONFIG_WORK_FROM_EXPORT:-}" ]]; then
