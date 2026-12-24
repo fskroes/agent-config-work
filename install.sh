@@ -50,7 +50,15 @@ shopt -s dotglob nullglob
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATE="$HOME/.local/state/agent-config-work"
-BACKUP="$STATE/backups/$(date +%Y%m%d-%H%M%S)"
+BACKUP_TS="$(date +%Y%m%d-%H%M%S)"
+BACKUP="$STATE/backups/$BACKUP_TS"
+if [[ -e "$BACKUP" ]]; then
+  _bn=2
+  while [[ -e "$STATE/backups/${BACKUP_TS}-${_bn}" ]]; do
+    _bn=$((_bn + 1))
+  done
+  BACKUP="$STATE/backups/${BACKUP_TS}-${_bn}"
+fi
 NAME=""
 REPOS=()
 ORIGINAL_ARGS=("$@")
@@ -68,14 +76,34 @@ done
 FROM_STATE=0
 [[ -n "$NAME" || ! -f "$STATE/name" ]] || { NAME="$(head -n 1 "$STATE/name")"; FROM_STATE=1; }
 command -v python3 >/dev/null || { echo "  STOP: python3 is needed to render the files and edit settings.json" >&2; exit 1; }
-if [[ -n "$NAME" ]] && ! python3 -c 'import sys; n = sys.argv[1]
+if [[ -z "${AGENT_CONFIG_WORK_LOCKED:-}" ]]; then
+  if [[ -n "$NAME" ]]; then
+    _name_ok=0
+    _name_re="^[A-Za-z][A-Za-z .'-]*$"
+    _old_lc="${LC_ALL-}"
+    LC_ALL=C
+    if ((${#NAME} <= 60)) && [[ "$NAME" =~ $_name_re ]]; then
+      _name_ok=1
+    elif [[ -n "${NAME//[ -~]/}" ]]; then
+      _name_ok=2
+    fi
+    if [[ -n "$_old_lc" ]]; then LC_ALL="$_old_lc"; else unset LC_ALL; fi
+    if (( _name_ok == 2 )); then
+      _name_ok=0
+      if python3 -c 'import sys; n = sys.argv[1]
 sys.exit(0 if len(n) <= 60 and n[0].isalpha() and all(c.isalpha() or c in " .-\x27" for c in n) else 1)' "$NAME"; then
-  if ((FROM_STATE)); then
-    echo "  STOP: the saved name in $STATE/name has a character --name does not take. Run ./install.sh --name NAME again." >&2
-  else
-    echo "  STOP: --name takes letters, spaces, . - and ' only, at most 60 (for example --name \"Anne-Marie O'Brien\")" >&2
+        _name_ok=1
+      fi
+    fi
+    if (( !_name_ok )); then
+      if ((FROM_STATE)); then
+        echo "  STOP: the saved name in $STATE/name has a character --name does not take. Run ./install.sh --name NAME again." >&2
+      else
+        echo "  STOP: --name takes letters, spaces, . - and ' only, at most 60 (for example --name \"Anne-Marie O'Brien\")" >&2
+      fi
+      exit 2
+    fi
   fi
-  exit 2
 fi
 
 CSET="$HOME/.copilot/settings.json"
@@ -86,29 +114,39 @@ for f in copilot-instructions.md work-settings.json hooks/guard.json hooks/guard
          hooks/comment_scan.py hooks/fresh_session.py scripts/agent-config.sh scripts/agent-config-status.sh scripts/repo_check.py scripts/repo-hooks.sh; do
   [[ -f "$REPO/$f" ]] || { echo "  STOP: missing in this export: $f" >&2; exit 1; }
 done
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d, dict) and d else 1)' "$WSET" 2>/dev/null \
-  || { echo "  STOP: work-settings.json is not a JSON object with keys" >&2; exit 1; }
+if [[ -z "${AGENT_CONFIG_WORK_LOCKED:-}" && -z "${AGENT_CONFIG_WORK_FROM_EXPORT:-}" ]]; then
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d, dict) and d else 1)' "$WSET" 2>/dev/null \
+    || { echo "  STOP: work-settings.json is not a JSON object with keys" >&2; exit 1; }
+fi
 WORK_NAMES=()
 for d in "$REPO"/skills/*; do
-  [[ "$(basename "$d")" == .* ]] && continue
-  [[ -f "$d/SKILL.md" ]] || { echo "  STOP: skills/$(basename "$d") has no SKILL.md" >&2; exit 1; }
-  WORK_NAMES+=("$(basename "$d")")
+  _dn="${d##*/}"
+  [[ "$_dn" == .* ]] && continue
+  [[ -f "$d/SKILL.md" ]] || { echo "  STOP: skills/$_dn has no SKILL.md" >&2; exit 1; }
+  WORK_NAMES+=("$_dn")
 done
 ((${#WORK_NAMES[@]})) || { echo "  STOP: this export holds no skill" >&2; exit 1; }
 
 if [[ -z "${AGENT_CONFIG_WORK_LOCKED:-}" ]]; then
-  mkdir -p "$(dirname "$RENDER")"
-  exec python3 -c 'import fcntl, os, sys
+  mkdir -p "${RENDER%/*}"
+  LOCK_FILE="${RENDER%/*}/install.lock"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK_FILE"
+    flock 9
+    AGENT_CONFIG_WORK_LOCKED=1
+  else
+    exec python3 -c 'import fcntl, os, sys
 fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT, 0o644)
 fcntl.flock(fd, fcntl.LOCK_EX)
 os.set_inheritable(fd, True)
 os.execvpe("bash", ["bash"] + sys.argv[2:], dict(os.environ, AGENT_CONFIG_WORK_LOCKED="1"))' \
-    "$(dirname "$RENDER")/install.lock" "${BASH_SOURCE[0]}" ${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}
+      "$LOCK_FILE" "${BASH_SOURCE[0]}" ${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}
+  fi
 fi
 
 backup() {
   local p="$1" rel="${1#"$HOME"/}"
-  mkdir -p "$BACKUP/$(dirname "$rel")"
+  mkdir -p "$BACKUP/${rel%/*}"
   mv "$p" "$BACKUP/$rel"
   echo "  backed up $rel"
 }
@@ -126,7 +164,7 @@ link() {
   elif [[ -e "$dst" || -L "$dst" ]]; then
     backup "$dst"
   fi
-  mkdir -p "$(dirname "$dst")"
+  mkdir -p "${dst%/*}"
   ln -s "$src" "$dst"
   echo "  linked  ${dst#"$HOME"/}"
 }
@@ -147,7 +185,10 @@ fi
 
 SRC_TAG=""
 if [[ -f "$REPO/VERSION" ]]; then
-  SRC_TAG="$(python3 -c 'import re, sys; m = re.search(r"\(agent-config [0-9a-f]+\)", open(sys.argv[1], encoding="utf-8").readline()); print(m.group(0) if m else "")' "$REPO/VERSION")"
+  IFS= read -r _ver_line < "$REPO/VERSION" || true
+  if [[ "$_ver_line" =~ \(agent-config\ [0-9a-f]+\) ]]; then
+    SRC_TAG="${BASH_REMATCH[0]}"
+  fi
 fi
 IS_GIT_WORK=0
 REPO_REAL="$(cd "$REPO" && pwd -P)"
@@ -166,9 +207,12 @@ else
 fi
 
 echo "render:"
-python3 - "$REPO" "$RENDER" "$NAME" "$INSTALLED_VERSION" <<'PY' || { echo "  STOP: could not render the export into $RENDER" >&2; exit 1; }
-import os, shutil, sys, tempfile
-src, link, name, version = sys.argv[1:5]
+SETTINGS_TMP="${RENDER%/*}/settings.merged.$$"
+SETTINGS_STATUS_FILE="${RENDER%/*}/settings.status.$$"
+trap 'rm -f "$SETTINGS_TMP" "$SETTINGS_STATUS_FILE"' EXIT
+python3 - "$REPO" "$RENDER" "$NAME" "$INSTALLED_VERSION" "$CSET" "$WSET" "$SETTINGS_TMP" "$SETTINGS_STATUS_FILE" <<'PY' || { echo "  STOP: could not render the export into $RENDER" >&2; exit 1; }
+import copy, json, os, shutil, sys, tempfile
+src, link, name, version, cset_path, wset_path, out_tmp, out_status = sys.argv[1:9]
 base = os.path.dirname(link)   # this run holds install.lock here, so no other run renders now
 os.makedirs(base, exist_ok=True)
 new = tempfile.mkdtemp(prefix="rendered.", dir=base)
@@ -234,6 +278,48 @@ for e in os.listdir(base):
     p = os.path.join(base, e)
     if e.startswith("rendered.") and e != live and p != new and os.path.isdir(p) and not os.path.islink(p):
         shutil.rmtree(p, ignore_errors=True)
+
+def compute_settings():
+    try:
+        want = json.load(open(wset_path))
+    except Exception:
+        return "1", ""
+    if not os.path.exists(cset_path):
+        data = {}
+    else:
+        try:
+            raw = open(cset_path).read()
+        except OSError:
+            return "1", ""
+        if not raw.strip():
+            data = {}
+        else:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                return "20", ""
+            if not isinstance(data, dict):
+                return "20", ""
+
+    def merge(dst, s):
+        for k, v in s.items():
+            if isinstance(v, dict) and isinstance(dst.get(k), dict):
+                merge(dst[k], v)
+            else:
+                dst[k] = copy.deepcopy(v)
+
+    old = json.dumps(data, sort_keys=True)
+    merge(data, want)
+    if json.dumps(data, sort_keys=True) == old:
+        return "0", ""
+    return "10", json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+st_code, merged_txt = compute_settings()
+with open(out_status, "w", encoding="utf-8") as sf:
+    sf.write(st_code)
+if st_code == "10":
+    with open(out_tmp, "w", encoding="utf-8") as tf:
+        tf.write(merged_txt)
 PY
 echo "  wrote   ${RENDER#"$HOME"/}${NAME:+ (for $NAME)}"
 mkdir -p "$STATE"
@@ -298,53 +384,31 @@ link hooks/agent_config.py "$HOME/.copilot/hooks/agent_config.py"
 link hooks/comment_scan.py "$HOME/.copilot/hooks/comment_scan.py"
 link hooks/fresh_session.py "$HOME/.copilot/hooks/fresh_session.py"
 for f in "$REPO"/scripts/*; do
-  [[ "$(basename "$f")" == .* ]] && continue
-  link "scripts/$(basename "$f")" "$HOME/.claude/scripts/$(basename "$f")"
+  _fn="${f##*/}"
+  [[ "$_fn" == .* ]] && continue
+  link "scripts/$_fn" "$HOME/.claude/scripts/$_fn"
 done
 
 echo "repo hooks:"
-bash "$HOME/.claude/scripts/repo-hooks.sh" install ${REPOS[@]+"${REPOS[@]}"} \
-  || echo "  WARN    some repo hooks were not installed, see above" >&2
+if ((${#REPOS[@]})) || [[ -d "${AGENT_REPOS:-$HOME/dev}" ]]; then
+  bash "$HOME/.claude/scripts/repo-hooks.sh" install ${REPOS[@]+"${REPOS[@]}"} \
+    || echo "  WARN    some repo hooks were not installed, see above" >&2
+else
+  echo "repo hooks: 0 installed, 0 unchanged, 0 skipped, 0 errors"
+fi
 
 echo "copilot settings.json:"
-status=0
-NEW="$(python3 - "$CSET" "$WSET" <<'PY'
-import copy, json, os, sys
-path, want = sys.argv[1], json.load(open(sys.argv[2]))
-if not os.path.exists(path) or not open(path).read().strip():   # missing or empty: start fresh
-    data = {}
-else:
-    try:
-        data = json.load(open(path))
-    except ValueError:
-        sys.exit(20)
-    if not isinstance(data, dict):
-        sys.exit(20)
-
-def merge(dst, src):
-    for k, v in src.items():
-        if isinstance(v, dict) and isinstance(dst.get(k), dict):
-            merge(dst[k], v)
-        else:
-            dst[k] = copy.deepcopy(v)
-
-old = json.dumps(data, sort_keys=True)   # text, not ==: in Python 0 == False and 1 == True
-merge(data, want)
-if json.dumps(data, sort_keys=True) == old:
-    sys.exit(0)
-print(json.dumps(data, indent=2, ensure_ascii=False))
-sys.exit(10)
-PY
-)" || status=$?
+status="$(cat "$SETTINGS_STATUS_FILE" 2>/dev/null || echo 1)"
 case "$status" in
   0)  echo "  ok      .copilot/settings.json" ;;
   10) [[ -e "$CSET" ]] && backup "$CSET"
-      mkdir -p "$(dirname "$CSET")"
-      printf '%s\n' "$NEW" > "$CSET"
+      mkdir -p "${CSET%/*}"
+      mv "$SETTINGS_TMP" "$CSET"
       echo "  wrote   .copilot/settings.json (keys from work-settings.json)" ;;
   20) echo "  WARN    .copilot/settings.json is not valid JSON, left alone. Merge work-settings.json into it by hand." >&2 ;;
   *)  echo "  WARN    could not read .copilot/settings.json (python3 exit $status), left alone." >&2 ;;
 esac
+rm -f "$SETTINGS_TMP" "$SETTINGS_STATUS_FILE"
 
 OLD_LABEL=com.fskroes.agent-config-work-update
 OLD_PLIST="$HOME/Library/LaunchAgents/$OLD_LABEL.plist"

@@ -187,63 +187,149 @@ def git(repo, *args, binary=False):
     return p.stdout if binary else p.stdout.decode("utf-8", "replace")
 
 
-def in_progress(repo):
+def has_head_commit(repo, git_dir=None, common_dir=None):
+    if git_dir and common_dir:
+        head_file = os.path.join(repo, git_dir, "HEAD")
+        try:
+            with open(head_file, encoding="utf-8") as fh:
+                head = fh.read().strip()
+        except OSError:
+            head = ""
+        if head.startswith("ref: "):
+            ref = head[5:].strip()
+            for base in (os.path.join(repo, git_dir), os.path.join(repo, common_dir)):
+                if os.path.isfile(os.path.join(base, ref)):
+                    return True
+            packed = os.path.join(repo, common_dir, "packed-refs")
+            try:
+                with open(packed, encoding="utf-8", errors="replace") as fh:
+                    suffix = " " + ref
+                    for line in fh:
+                        if line.rstrip("\r\n").endswith(suffix) and not line.startswith("#"):
+                            return True
+            except OSError:
+                pass
+        elif len(head) >= 40 and all(c in "0123456789abcdef" for c in head[:40].lower()):
+            return True
+    return bool(git(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"))
+
+
+def repo_probe(repo):
+    args = ["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir", "--git-path", "SQUASH_MSG"]
     for name in IN_PROGRESS:
-        path = (git(repo, "rev-parse", "--git-path", name) or "").strip()
-        if path and os.path.exists(os.path.join(repo, path)):
+        args.extend(["--git-path", name])
+    out = git(repo, *args)
+    if not out:
+        return None
+    lines = out.splitlines()
+    if len(lines) < 4 + len(IN_PROGRESS):
+        return None
+    top = lines[0].strip()
+    git_dir = os.path.abspath(os.path.join(repo, lines[1].strip()))
+    common = os.path.abspath(os.path.join(repo, lines[2].strip()))
+    squash_raw = lines[3].strip()
+    squash_p = os.path.abspath(os.path.join(repo, squash_raw)) if squash_raw else ""
+    active = None
+    for name, path in zip(IN_PROGRESS, lines[4:]):
+        p = path.strip()
+        if p and os.path.exists(os.path.abspath(os.path.join(repo, p))):
+            active = name
+            break
+    squash = bool(squash_p) and os.path.exists(squash_p)
+    return top, git_dir, common, squash, active
+
+
+def in_progress(repo):
+    args = ["rev-parse"]
+    for name in IN_PROGRESS:
+        args.extend(["--git-path", name])
+    out = git(repo, *args)
+    if not out:
+        return None
+    for name, path in zip(IN_PROGRESS, out.splitlines()):
+        p = path.strip()
+        if p and os.path.exists(os.path.join(repo, p)):
             return name
     return None
 
 
 class Change:
 
-    def __init__(self, repo, new=None, old=None):
+    def __init__(self, repo, new=None, old=None, git_dir=None, common_dir=None, squash=None):
         self.repo, self.new = repo, new
         if old is None:
-            old = "HEAD" if git(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}") else EMPTY_TREE
+            old = "HEAD" if has_head_commit(repo, git_dir=git_dir, common_dir=common_dir) else EMPTY_TREE
         self.old = old
+        self._files = None
+        self._diffs = {}
+        self._blobs = {}
+        self._old_blobs = {}
+        self._listing = None
+        self._old_listing = None
+        self._squash = squash
+        self._common_dir = common_dir
+
+    def squash_pending(self):
+        if self._squash is None:
+            self._squash = squash_pending(self.repo)
+        return self._squash
 
     def diff(self, *args, paths=()):
-        base = ["diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
-        span = ["--cached", self.old] if self.new is None else [self.old, self.new]
-        return git(self.repo, *base, *args, *span, *(["--", *paths] if paths else [])) or ""
+        key = (args, tuple(paths))
+        if key not in self._diffs:
+            base = ["diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
+            span = ["--cached", self.old] if self.new is None else [self.old, self.new]
+            self._diffs[key] = git(self.repo, *base, *args, *span, *(["--", *paths] if paths else [])) or ""
+        return self._diffs[key]
 
     def files(self):
-        parts = self.diff("-M", "-z", "--name-status", "--diff-filter=ACMR").split("\0")
-        out, i = [], 0
-        while i < len(parts) and parts[i]:
-            status = parts[i]
-            if status[0] in "RC":
-                out.append((status[0], parts[i + 2], parts[i + 1], int(status[1:] or 0)))
-                i += 3
-            else:
-                out.append((status[0], parts[i + 1], parts[i + 1], 0))
-                i += 2
-        return out
+        if self._files is None:
+            parts = self.diff("-M", "-z", "--name-status", "--diff-filter=ACMR").split("\0")
+            out, i = [], 0
+            while i < len(parts) and parts[i]:
+                status = parts[i]
+                if status[0] in "RC":
+                    out.append((status[0], parts[i + 2], parts[i + 1], int(status[1:] or 0)))
+                    i += 3
+                else:
+                    out.append((status[0], parts[i + 1], parts[i + 1], 0))
+                    i += 2
+            self._files = out
+        return self._files
 
     def spec(self, path):
         return f":{path}" if self.new is None else f"{self.new}:{path}"
 
     def blob(self, path):
-        return git(self.repo, "show", self.spec(path), binary=True)
+        if path not in self._blobs:
+            self._blobs[path] = git(self.repo, "show", self.spec(path), binary=True)
+        return self._blobs[path]
 
     def old_blob(self, path):
-        return git(self.repo, "show", f"{self.old}:{path}", binary=True)
+        if path not in self._old_blobs:
+            self._old_blobs[path] = git(self.repo, "show", f"{self.old}:{path}", binary=True)
+        return self._old_blobs[path]
 
     def size(self, path):
+        if path in self._blobs and self._blobs[path] is not None:
+            return len(self._blobs[path])
         out = git(self.repo, "cat-file", "-s", self.spec(path))
         return int(out) if out and out.strip().isdigit() else 0
 
     def listing(self):
-        if self.new is None:
-            out = git(self.repo, "ls-files", "-z")
-        else:
-            out = git(self.repo, "ls-tree", "-r", "-z", "--name-only", self.new)
-        return [f for f in (out or "").split("\0") if f]
+        if self._listing is None:
+            if self.new is None:
+                out = git(self.repo, "ls-files", "-z")
+            else:
+                out = git(self.repo, "ls-tree", "-r", "-z", "--name-only", self.new)
+            self._listing = [f for f in (out or "").split("\0") if f]
+        return self._listing
 
     def old_listing(self):
-        out = git(self.repo, "ls-tree", "-r", "-z", "--name-only", self.old)
-        return [f for f in (out or "").split("\0") if f]
+        if self._old_listing is None:
+            out = git(self.repo, "ls-tree", "-r", "-z", "--name-only", self.old)
+            self._old_listing = [f for f in (out or "").split("\0") if f]
+        return self._old_listing
 
     def lfs_tracked(self, path):
         if self.new is None:
@@ -296,12 +382,13 @@ def has_body(ext, text):
     return "{" in text or "=>" in text
 
 
-def definitions(diff, sign):
+def definitions(diff, sign, allowed=None):
     found, path = {}, None
     m = metrics()
     for line in diff.splitlines():
         if line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else None
+            cand = line[6:] if line.startswith("+++ b/") else None
+            path = cand if (cand and (allowed is None or cand in allowed)) else None
         elif line.startswith("--- ") or line.startswith("diff --git "):
             continue
         elif line[:1] == sign and path and not m.COMMENT_LINE.match(line[1:]):
@@ -325,9 +412,10 @@ def untested_problem(change, body):
         return None
     if m.NO_TEST_LINE.search(body):
         return None
-    diff = change.diff("-U0", paths=code)
-    removed = definitions(diff, "-")
-    new = [hit for name, hit in definitions(diff, "+").items() if name not in removed]
+    diff = change.diff("-U0")
+    allowed = set(code)
+    removed = definitions(diff, "-", allowed=allowed)
+    new = [hit for name, hit in definitions(diff, "+", allowed=allowed).items() if name not in removed]
     if not new:
         return None
     return (f"no-test: the change adds a definition ({new[0]}) and no test, eval or verify path. "
@@ -335,7 +423,7 @@ def untested_problem(change, body):
 
 
 def llm_problem(change, body):
-    if not enabled("llm-api"):
+    if not enabled("llm-api") or not change.files():
         return None
     hit = metrics().llm_api_added(change.diff("-U0"))
     if hit and not LLM_API_LINE.search(body):
@@ -368,6 +456,8 @@ def artifact_kind(path, binary):
 def binary_problems(change):
     out = []
     if not enabled("binary"):
+        return out
+    if not any(status == "A" for status, _, _, _ in change.files()):
         return out
     numstat = change.diff("-z", "--numstat", "--no-renames", "--diff-filter=A").split("\0")
     for entry in numstat:
@@ -411,11 +501,11 @@ def cross_import_problems(change):
     if not enabled("cross-import"):
         return []
     m = metrics()
-    new_files = change.listing()
-    if not any(f.startswith("services/") for f in new_files):
-        return []
     changed = [(p, old) for _, p, old, _ in change.files() if p.startswith("services/") and p.endswith(m.CODE_EXT)]
     if not changed:
+        return []
+    new_files = change.listing()
+    if not any(f.startswith("services/") for f in new_files):
         return []
     old_of = dict(changed)
     new_hits = [h for h in hits_in(change.repo, new_files, [p for p, _ in changed], change.blob)
@@ -466,22 +556,33 @@ def squash_pending(repo):
     return bool(path) and os.path.exists(os.path.join(repo, path))
 
 
-def comment_report(repo, entries):
-    if comments_allowed(repo) or squash_pending(repo):
+def comment_report(repo, entries, squash=None):
+    if not entries:
+        return []
+    if squash is True:
         return []
     scan = load("comment_scan", "hooks/comment_scan.py")
-    vendored = vendored_paths(repo, [path for path, _, new in entries if new is not None and scan.language(path)])
-    out = []
+    flagged = []
     for path, old, new in entries:
-        if new is None or not scan.language(path) or path in vendored:
+        if new is None or not scan.language(path):
             continue
         hits = [h for h in scan.added(new, old or "", path) if not h.allowed]
         if hits:
-            first = (hits[0].text.strip().splitlines() or [""])[0][:60]
-            more = f" and {len(hits) - 1} more" if len(hits) > 1 else ""
-            out.append(f"comment: {path}:{hits[0].line} adds a {hits[0].kind} ('{first}'){more}. Add no code comments "
-                       "and no docstrings: rename or restructure the code, put the reason in the commit message, turn "
-                       "a rule into a check. Tool directives, license headers and standalone external https:// URLs pass.")
+            flagged.append((path, hits))
+    if not flagged:
+        return []
+    if comments_allowed(repo) or (squash is None and squash_pending(repo)):
+        return []
+    vendored = vendored_paths(repo, [path for path, _ in flagged])
+    out = []
+    for path, hits in flagged:
+        if path in vendored:
+            continue
+        first = (hits[0].text.strip().splitlines() or [""])[0][:60]
+        more = f" and {len(hits) - 1} more" if len(hits) > 1 else ""
+        out.append(f"comment: {path}:{hits[0].line} adds a {hits[0].kind} ('{first}'){more}. Add no code comments "
+                   "and no docstrings: rename or restructure the code, put the reason in the commit message, turn "
+                   "a rule into a check. Tool directives, license headers and standalone external https:// URLs pass.")
     return out
 
 
@@ -503,20 +604,20 @@ def new_suppressions(scan, path, old, new):
 
 
 def suppression_problem(change, body):
-    if not enabled("suppression") or SUPPRESSION_LINE.search(body) or squash_pending(change.repo):
+    if not enabled("suppression") or SUPPRESSION_LINE.search(body) or change.squash_pending():
         return None
     scan = load("comment_scan", "hooks/comment_scan.py")
-    files = list(change.files())
-    vendored = vendored_paths(change.repo, [path for _, path, _, _ in files if scan.language(path)])
     found = []
-    for status, path, old_path, _ in files:
-        if path in vendored:
-            continue
+    for status, path, old_path, _ in change.files():
         new = text_of(change.blob(path)) if scan.language(path) else None
         if new is None:
             continue
         old = (text_of(change.old_blob(old_path)) or "") if status in "MRC" else ""
         found += [(path, line, rule) for line, rule in new_suppressions(scan, path, old, new)]
+    if not found:
+        return None
+    vendored = vendored_paths(change.repo, [path for path, _, _ in found])
+    found = [item for item in found if item[0] not in vendored]
     if not found:
         return None
     path, line, rule = found[0]
@@ -648,7 +749,7 @@ def new_temp_dirs(path, old, new):
 
 
 def temp_dir_problem(change, body):
-    if not enabled("temp-dir") or TEMP_DIR_LINE.search(body) or squash_pending(change.repo):
+    if not enabled("temp-dir") or TEMP_DIR_LINE.search(body) or change.squash_pending():
         return None
     found = []
     for status, path, old_path, _ in change.files():
@@ -761,7 +862,7 @@ def new_chrome_launches(path, old, new):
 
 
 def chrome_clone_problem(change, body):
-    if not enabled("chrome-clone") or CHROME_CLONE_LINE.search(body) or squash_pending(change.repo):
+    if not enabled("chrome-clone") or CHROME_CLONE_LINE.search(body) or change.squash_pending():
         return None
     found = []
     for status, path, old_path, _ in change.files():
@@ -783,8 +884,9 @@ def anti_poteto_mod():
     return load("anti_poteto", "agent-metrics/anti_poteto.py")
 
 
-def harness_repo_root(repo):
-    common = (git(repo, "rev-parse", "--git-common-dir") or "").strip()
+def harness_repo_root(repo, common=None):
+    if common is None:
+        common = (git(repo, "rev-parse", "--git-common-dir") or "").strip()
     if common:
         common_abs = os.path.realpath(os.path.join(repo, common))
         root = os.path.dirname(common_abs)
@@ -798,9 +900,9 @@ def harness_repo_root(repo):
 
 
 def harness_freeze_problem(change, body):
-    if not enabled("harness-freeze") or HARNESS_OVERRIDE_LINE.search(body) or squash_pending(change.repo):
+    if not enabled("harness-freeze") or HARNESS_OVERRIDE_LINE.search(body) or change.squash_pending():
         return None
-    harness_root = harness_repo_root(change.repo)
+    harness_root = harness_repo_root(change.repo, common=change._common_dir)
     if not harness_root:
         return None
     ap = anti_poteto_mod()
@@ -832,7 +934,9 @@ def comment_problems(change):
         if scan.language(path):
             old = text_of(change.old_blob(old_path)) if status in "MRC" else ""
             entries.append((path, old, text_of(change.blob(path))))
-    return comment_report(change.repo, entries)
+    if not entries:
+        return []
+    return comment_report(change.repo, entries, squash=change.squash_pending())
 
 
 def work_export_problems(change):
@@ -950,13 +1054,14 @@ def main(argv=None):
     ap.add_argument("--repo", default=".")
     args = ap.parse_args(argv)
     try:
-        repo = (git(args.repo, "rev-parse", "--show-toplevel") or "").strip()
-        if not repo:
+        probed = repo_probe(args.repo)
+        if not probed or not probed[0]:
             print("repo_check: not a git repo, skipped", file=sys.stderr)
             return 0
-        if in_progress(repo):
+        repo, git_dir, common, squash, active = probed
+        if active:
             return 0
-        change = Change(repo)
+        change = Change(repo, git_dir=git_dir, common_dir=common, squash=squash)
         if args.mode == "commit-msg":
             if not args.message_file:
                 ap.error("commit-msg needs the message file")

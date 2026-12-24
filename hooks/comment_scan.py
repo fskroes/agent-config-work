@@ -1,4 +1,6 @@
 import bisect
+import collections
+import itertools
 import os
 import re
 from collections import namedtuple
@@ -1064,94 +1066,174 @@ def _python_docstring_text(tokens):
     return "".join(parts)
 
 
+_PY_TOK = None
+
+
+def _py_tok():
+    global _PY_TOK
+    if _PY_TOK is None:
+        import io
+        import tokenize
+        try:
+            from _tokenize import TokenizerIter
+        except ImportError:
+            TokenizerIter = None
+        _PY_TOK = (
+            io.StringIO, tokenize.TokenError, tokenize.generate_tokens, TokenizerIter,
+            tokenize.COMMENT, tokenize.STRING, tokenize.NEWLINE, tokenize.NL,
+            tokenize.INDENT, tokenize.DEDENT, tokenize.OP, tokenize.NAME,
+            tokenize.ENDMARKER, tokenize.ENCODING,
+            frozenset((tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING)),
+        )
+    return _PY_TOK
+
+
+def _python_token_iter(text):
+    string_io, _, generate_tokens, tokenizer_iter = _py_tok()[:4]
+    readline = string_io(text).readline
+    if tokenizer_iter is not None:
+        try:
+            return tokenizer_iter(readline, extra_tokens=True)
+        except TypeError:
+            pass
+    return generate_tokens(readline)
+
+
 def _python_tokens(text):
-    import io
-    import tokenize
-    readline = io.StringIO(text).readline
-    try:
-        from _tokenize import TokenizerIter
-        return list(TokenizerIter(readline, extra_tokens=True))
-    except (ImportError, TypeError):
-        return list(tokenize.generate_tokens(readline))
+    return list(_python_token_iter(text))
 
 
-def _lex_python(text):
-    import tokenize
-    try:
-        tokens = _python_tokens(text)
-    except (tokenize.TokenError, SyntaxError):
-        raise Unreadable
-    starts = [0]
-    for m in re.finditer("\n", text):
-        starts.append(m.end())
-    COMMENT, STRING, NEWLINE, NL = tokenize.COMMENT, tokenize.STRING, tokenize.NEWLINE, tokenize.NL
-    INDENT, DEDENT, OP, NAME = tokenize.INDENT, tokenize.DEDENT, tokenize.OP, tokenize.NAME
-    ENDMARKER, ENCODING = tokenize.ENDMARKER, tokenize.ENCODING
+def _lex_python(text, starts=None):
+    (_, token_error, _, _, COMMENT, STRING, NEWLINE, NL, _INDENT, DEDENT, OP, NAME,
+     ENDMARKER, _ENCODING, IGNORE_KINDS) = _py_tok()
+    if starts is None:
+        starts = _line_starts(text)
+    it = iter(_python_token_iter(text))
+    buf = collections.deque()
+    popleft = buf.popleft
+    buf_append = buf.append
     found = []
+    append = found.append
+    plain_match = PLAIN_STRING.match
     statement_start = True
     eligible = True
     owner_module = True
     header = False
     depth = 0
-    index = 0
-    count = len(tokens)
-    while index < count:
-        token = tokens[index]
-        kind = token[0]
-        if kind == COMMENT:
-            start, end = token[2], token[3]
-            found.append(Found(starts[start[0] - 1] + start[1], starts[end[0] - 1] + end[1], token[1][1:], "comment",
-                               False, None))
-        elif kind == NEWLINE:
-            statement_start = True
-        elif kind in (NL, INDENT, DEDENT, ENCODING):
-            pass
-        elif statement_start:
-            statement_start = False
-            if kind == STRING and eligible and PLAIN_STRING.match(token[1]):
-                last = index
-                while tokens[last + 1][0] == STRING and PLAIN_STRING.match(tokens[last + 1][1]):
-                    last += 1
-                after = last + 1
-                while tokens[after][0] == COMMENT:
-                    after += 1
-                joined = tokens[after][0] == OP and tokens[after][1] == ";" and tokens[after + 1][0] not in (NEWLINE, ENDMARKER)
-                if joined:
-                    start, end = token[2], tokens[after + 1][2]
-                    found.append(Found(starts[start[0] - 1] + start[1], starts[end[0] - 1] + end[1],
-                                       _python_docstring_text(tokens[index:last + 1]), "docstring", owner_module, ";"))
-                    index = after
-                    after = -1
-                elif tokens[after][0] == OP and tokens[after][1] == ";":
-                    last = after
-                    after += 1
-                if after != -1 and tokens[after][0] in (NEWLINE, ENDMARKER):
-                    lookahead = after + 1
-                    while lookahead < count and tokens[lookahead][0] in (NL, COMMENT):
-                        lookahead += 1
-                    sole = lookahead >= count or tokens[lookahead][0] in (DEDENT, ENDMARKER)
-                    repl = "" if owner_module else ("pass" if sole else "")
-                    start, end = token[2], tokens[last][3]
-                    found.append(Found(starts[start[0] - 1] + start[1], starts[end[0] - 1] + end[1],
-                                       _python_docstring_text(tokens[index:last + 1]), "docstring", owner_module, repl))
-                    index = last
-            eligible = False
-            owner_module = False
-            word = token[1] if kind == NAME else ""
-            if word in ("def", "class") or (word == "async" and tokens[index + 1][1] == "def"):
-                header = True
-                depth = 0
-        elif header and kind == OP:
-            if token[1] in "([{":
-                depth += 1
-            elif token[1] in ")]}":
-                depth -= 1
-            elif token[1] == ":" and depth == 0:
-                header = False
-                eligible = True
-                statement_start = True
-        index += 1
-    return found
+
+    def peek(offset):
+        while len(buf) <= offset:
+            nxt = next(it, None)
+            if nxt is None:
+                return None
+            buf_append(nxt)
+        return buf[offset]
+
+    try:
+        while True:
+            stream = buf if buf else it
+            while True:
+                if stream is buf:
+                    if not buf:
+                        break
+                    token = popleft()
+                else:
+                    token = next(it, None)
+                    if token is None:
+                        return found
+                kind = token[0]
+                if not statement_start and not header:
+                    if kind == NEWLINE:
+                        statement_start = True
+                    elif kind == COMMENT:
+                        start, end = token[2], token[3]
+                        append(Found(starts[start[0] - 1] + start[1], starts[end[0] - 1] + end[1],
+                                     token[1][1:], "comment", False, None))
+                    continue
+                if kind == COMMENT:
+                    start, end = token[2], token[3]
+                    append(Found(starts[start[0] - 1] + start[1], starts[end[0] - 1] + end[1],
+                                 token[1][1:], "comment", False, None))
+                elif kind == NEWLINE:
+                    statement_start = True
+                elif kind in IGNORE_KINDS:
+                    pass
+                elif statement_start:
+                    statement_start = False
+                    if kind == STRING and eligible and plain_match(token[1]):
+                        parts = [token]
+                        k = 0
+                        while True:
+                            nxt = peek(k)
+                            if nxt is None or nxt[0] != STRING or not plain_match(nxt[1]):
+                                break
+                            parts.append(nxt)
+                            k += 1
+                        last_k = k
+                        last_tok = parts[-1]
+                        after_k = k
+                        while True:
+                            nxt = peek(after_k)
+                            if nxt is None or nxt[0] != COMMENT:
+                                break
+                            after_k += 1
+                        after_tok = peek(after_k)
+                        after_next = peek(after_k + 1)
+                        joined = (after_tok is not None and after_tok[0] == OP and after_tok[1] == ";"
+                                  and after_next is not None and after_next[0] not in (NEWLINE, ENDMARKER))
+                        if joined:
+                            start, end = token[2], after_next[2]
+                            append(Found(starts[start[0] - 1] + start[1], starts[end[0] - 1] + end[1],
+                                         _python_docstring_text(parts), "docstring", owner_module, ";"))
+                            for _ in range(after_k + 1):
+                                popleft()
+                            after_tok = None
+                        elif after_tok is not None and after_tok[0] == OP and after_tok[1] == ";":
+                            last_tok = after_tok
+                            last_k = after_k + 1
+                            after_k += 1
+                            after_tok = peek(after_k)
+                        if after_tok is not None and after_tok[0] in (NEWLINE, ENDMARKER):
+                            la_k = after_k + 1
+                            while True:
+                                nxt = peek(la_k)
+                                if nxt is None or nxt[0] not in (NL, COMMENT):
+                                    break
+                                la_k += 1
+                            la_tok = peek(la_k)
+                            sole = la_tok is None or la_tok[0] in (DEDENT, ENDMARKER)
+                            repl = "" if owner_module else ("pass" if sole else "")
+                            start, end = token[2], last_tok[3]
+                            append(Found(starts[start[0] - 1] + start[1], starts[end[0] - 1] + end[1],
+                                         _python_docstring_text(parts), "docstring", owner_module, repl))
+                            for _ in range(last_k):
+                                popleft()
+                    eligible = False
+                    owner_module = False
+                    if kind == NAME:
+                        word = token[1]
+                        if word in ("def", "class"):
+                            header = True
+                            depth = 0
+                        elif word == "async":
+                            nxt = peek(0)
+                            if nxt is not None and nxt[1] == "def":
+                                header = True
+                                depth = 0
+                    if stream is it and buf:
+                        break
+                elif header and kind == OP:
+                    ch = token[1]
+                    if ch in "([{":
+                        depth += 1
+                    elif ch in ")]}":
+                        depth -= 1
+                    elif ch == ":" and depth == 0:
+                        header = False
+                        eligible = True
+                        statement_start = True
+    except (token_error, SyntaxError):
+        raise Unreadable
 
 
 MARKUP_TOKEN = re.compile(r"<!--|<!\[CDATA\[|<\?|<!|</?[A-Za-z][^\s/>]*")
@@ -1328,11 +1410,11 @@ def _lex_make(text):
     return found
 
 
-def _find_all(text, lang):
+def _find_all(text, lang, starts=None):
     shift = 1 if text.startswith("﻿") else 0
     body = text[shift:]
     if lang == "python":
-        found = _lex_python(body)
+        found = _lex_python(body, starts if (starts is not None and not shift) else None)
     elif lang == "markup":
         found = _lex_markup(body)
     elif lang == "yaml":
@@ -1348,7 +1430,7 @@ def _find_all(text, lang):
 
 
 def _line_starts(text):
-    return [0] + [m.end() for m in re.finditer("\n", text)]
+    return [0, *itertools.accumulate(len(s) + 1 for s in text.split("\n")[:-1])]
 
 
 def _line_of(starts, offset):
@@ -1359,8 +1441,9 @@ def _normal(text):
     return " ".join(part for part in (line.strip().lstrip("*").strip() for line in text.split("\n")) if part)
 
 
-def _spans_in_lines(text, found):
-    starts = _line_starts(text)
+def _spans_in_lines(text, found, starts=None):
+    if starts is None:
+        starts = _line_starts(text)
     return [(_line_of(starts, f.start), _line_of(starts, max(f.start, f.end - 1))) for f in found]
 
 
@@ -1430,7 +1513,8 @@ def _findings(text, path):
     lang = language(path, text)
     if lang is None:
         return None, [], []
-    found = _find_all(text, lang)
+    starts = _line_starts(text) if lang == "python" else None
+    found = _find_all(text, lang, starts)
     block_prefixes = BLOCK_PREFIXES.get(lang, ("!",))
     flags = [
         f.kind == "comment" and (allowed(f.text, lang, f.block) or (f.block and f.text.startswith(block_prefixes))
@@ -1439,7 +1523,7 @@ def _findings(text, path):
     ]
     lines = []
     if found:
-        lines = _spans_in_lines(text, found)
+        lines = _spans_in_lines(text, found, starts)
         if lang == "python" and "__doc__" in text:
             for k, f in enumerate(found):
                 if f.kind == "docstring" and f.block:

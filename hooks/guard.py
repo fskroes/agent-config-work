@@ -3825,6 +3825,49 @@ def maybe_warn_stale_config(p, copilot):
         return None
 
 
+def reset_caches():
+    global HOME, LIVE_EDIT_ROOTS, CAPPED_RUN_PATH, METRICS_DIR, DECISION_LOG
+    global NEW_DOC_ROOT, TRIAGE_POLLS, TASK_COMPLETE_WAIT, FRESH_SESSION_TOKENS
+    global T3_ENVIRONMENT_FILE, THREAD_WAIT_MAX_PER_THREAD, THREAD_WAIT_MAX_TOTAL, THREAD_WAIT_WINDOW_SEC
+    REPO_INFO.clear()
+    REPO_CFG.clear()
+    REPO_STATE.clear()
+    HOME = os.path.expanduser("~")
+    LIVE_EDIT_ROOTS = tuple(os.path.join(HOME, d) + os.sep for d in
+                            (".claude", ".codex", os.path.join(".copilot", "skills"), os.path.join(".copilot", "hooks"),
+                             os.path.join(".gemini", "config"),
+                             os.path.join(".t3", "userdata", "providers", "antigravity")))
+    CAPPED_RUN_PATH = os.environ.get("GUARD_CAPPED_RUN", os.path.join(HOME, ".claude", "scripts", CAPPED_RUN))
+    METRICS_DIR = os.path.join(HOME, ".claude", "agent-metrics")
+    DECISION_LOG = os.environ.get("GUARD_LOG") or os.path.join(METRICS_DIR, "history", "guard.jsonl")
+    NEW_DOC_ROOT = os.path.join(HOME, ".claude") + os.sep
+    try:
+        TRIAGE_POLLS = tuple(w * float(os.environ.get("GUARD_TRIAGE_WAIT") or 1) for w in (0.15, 0.15, 0.1))
+    except ValueError:
+        TRIAGE_POLLS = (0.15, 0.15, 0.1)
+    try:
+        TASK_COMPLETE_WAIT = float(os.environ.get("GUARD_TASK_COMPLETE_WAIT") or 3)
+    except ValueError:
+        TASK_COMPLETE_WAIT = 3.0
+    try:
+        FRESH_SESSION_TOKENS = int(os.environ.get("GUARD_FRESH_SESSION_TOKENS") or 150000)
+    except ValueError:
+        FRESH_SESSION_TOKENS = 150000
+    T3_ENVIRONMENT_FILE = os.path.join(HOME, ".t3", "userdata", "environment-id")
+    try:
+        THREAD_WAIT_MAX_PER_THREAD = int(os.environ.get("GUARD_THREAD_WAIT_MAX_PER_THREAD") or 1)
+    except ValueError:
+        THREAD_WAIT_MAX_PER_THREAD = 1
+    try:
+        THREAD_WAIT_MAX_TOTAL = int(os.environ.get("GUARD_THREAD_WAIT_MAX_TOTAL") or 3)
+    except ValueError:
+        THREAD_WAIT_MAX_TOTAL = 3
+    try:
+        THREAD_WAIT_WINDOW_SEC = float(os.environ.get("GUARD_THREAD_WAIT_WINDOW") or 600)
+    except ValueError:
+        THREAD_WAIT_WINDOW_SEC = 600.0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     copilot = argv[:2] == ["--format", "copilot"] or argv[:1] == ["--format=copilot"]
