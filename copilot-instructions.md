@@ -12,7 +12,7 @@ Stop only for: prompt stop point (default: PR open), destructive action, product
 
 - **small** (1-2 file non-behavioral): solo, touched checks.
 - **medium** (one module): solo unless splittable, touched suite, regression test, cold `/critic`.
-- **large** (new feature, contract/architecture, judgment-heavy): invoke `/large-task` (re-invoke after compaction).
+- **large** (new feature, contract/architecture, judgment-heavy): invoke `/large-task`.
 
 Test touched code; full suite on large/contract changes. State what actually ran in the final report.
 
@@ -20,12 +20,12 @@ Test touched code; full suite on large/contract changes. State what actually ran
 
 Do not work in the shared checkout or push to `main` (`shared-checkout`, `branch-in-shared`, `push-main`). `agent.mode solo` disables worktrees.
 
-- Outside linked worktrees, run `bash ~/.claude/scripts/worktree-setup.sh [type/]<slug> [base]` (unlisted `agent.branchTypes` print `STOP:`).
+- Outside linked worktrees, run `bash ~/.claude/scripts/worktree-setup.sh <slug> [base]` (max three words; unlisted `agent.branchTypes` print `STOP:`).
 - Bootstrap: `bash ~/.claude/scripts/worktree-bootstrap.sh` (unlink symlinked `node_modules` before `npm ci`/`install`, `symlink-node-modules`). Fork single-writer handles (db, port, container) with `${CLAUDE_CODE_SESSION_ID:0:8}`.
-- Next task: new session above 150k context (`fresh-session`, `runaway-session`), else `bash ~/.claude/scripts/worktree-next.sh [type/]<slug> [base]`.
+- Next task: new session above 150k context (`fresh-session`, `runaway-session`), else `bash ~/.claude/scripts/worktree-next.sh <slug> [base]`.
 - Guard writes/compaction: `bash ~/.claude/scripts/worktree-guard.sh` (`compact_reminder.py`); re-invoke active protocol skills after compaction.
-- Parallel writers use `isolation: "worktree"` (`parallel-isolation`). Critics run cold (`/critic`, `subagent-wait`, `offload`, `claude-delegate`). Wait on reactive completion instead of polling `t3_thread_wait` (`thread-wait-poll`).
-- Ship: stage, commit, rebase, push (`git push --force-with-lease --force-if-includes`, `force-push`), open PR for human merge (`merge-own`, `pr-body`, `stacked-pr`), print URL. Solo: run verify before merging (`solo-merge-verify`); migrations, deploy config, secrets, or production data go to a PR for Fernando (`solo-risky-merge`).
+- Parallel writers use `isolation: "worktree"` (`parallel-isolation`). Critics run cold (`/critic`, `offload`, `claude-delegate`). Sub-agent waits: `timeout` ≤270000 (`subagent-wait`). Await completion instead of polling `t3_thread_wait` (`thread-wait-poll`).
+- Ship: stage, commit, rebase, push (`git push --force-with-lease --force-if-includes`, `force-push`), open PR for human merge (`merge-own`, `stacked-pr`; `pr-body` headings: Change, Tests, Outcome), print URL. Solo: run verify before merging (`solo-merge-verify`); migrations, deploy config, secrets, or production data go to a PR for Fernando (`solo-risky-merge`).
 - Self-merge (`agent.selfMerge verify`, Fernando only, `self-merge-config`): `REVIEW.md` (`review_policy.py`) gates `bash ~/.claude/scripts/self-merge.sh` (`self-merge`). Cleanup is automatic (`reaper.py`).
 - Report restarts with exact commands (or none); list `sudo` commands for Fernando (`sudo`). Long-running jobs: invoke `/background-job`.
 
@@ -42,7 +42,7 @@ Do not work in the shared checkout or push to `main` (`shared-checkout`, `branch
 - Do not commit secrets (`secret-stage`) or binaries (`repo_check.py` `binary`); do not skip hooks with `--no-verify` (`no-verify`). Request missing secrets via `python3 ~/.claude/scripts/secret.py ask` (`secret-read`); give source and exact command/path for user-set secrets.
 - Confirm before destructive ops (`destructive`, `empty-var-path`) and before touching production (`production-confirm`).
 - Direct, concrete, no preamble, short sentences; cite `file:line`. No em dash (`repo_check.py`).
-- End with one status: `DONE`, `DONE_WITH_CONCERNS`, or `(BLOCKED / NEEDS_CONTEXT / STOPPED)` (no "partially done"):
+- End with one status: `DONE`, `DONE_WITH_CONCERNS`, or `(BLOCKED / NEEDS_CONTEXT / STOPPED)`:
 - **STOPPED**: Not done, because evidence showed it is not worth doing. Name the evidence and the decision row (file and ts) that holds Fernando's answer.
 
 ## This machine: work laptop, GitHub Copilot CLI only

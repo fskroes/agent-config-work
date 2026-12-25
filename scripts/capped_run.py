@@ -41,7 +41,8 @@ that cap; otherwise the reservation adapts from recent matching command history 
 (clamp(round(1.5 * p95(peak_gb), 1), 0.5, default_mem_gb) once 3 samples exist, else default_mem_gb)
 while keeping the hard OOM cap at default_mem_gb. Admission uses bounded backfill: a smaller waiting
 run that fits remaining budget may start ahead of an earlier larger waiting run that does not fit, as
-long as no earlier waiting run is --serial or has waited past CAPPED_RUN_STARVE_SECS (default 120 s).
+long as no earlier waiting run is --serial or has waited past CAPPED_RUN_STARVE_SECS (default 900 s, or
+half of --wait when that is shorter).
 A --serial run goes through the same queue with the whole budget as its share, so it waits only for
 the runs ahead of it. Every admitted run then holds capped-run.lock (shared; --serial exclusive) for
 its life.
@@ -80,7 +81,7 @@ STOP_GRACE = float(os.environ.get("CAPPED_RUN_GRACE", 5))
 MIN_ADAPTIVE_SAMPLES = 3
 MIN_ADAPTIVE_GB = 0.5
 ADAPTIVE_TAIL_BYTES = 1024 * 1024
-DEFAULT_STARVE_SECS = 120.0
+DEFAULT_STARVE_SECS = 900.0
 SKIP_VAL_FLAGS = frozenset((
     "-w", "--prefix", "-C", "--filter", "--only", "-p", "-k", "--config", "-f", "--file", "--project",
     "--timeout", "--mem-gb",
@@ -455,10 +456,14 @@ def adaptive_mem_gb(log_path, cmd, default_gb):
     return min(default_gb, max(MIN_ADAPTIVE_GB, est))
 
 
+def default_starve_secs(wait):
+    return min(DEFAULT_STARVE_SECS, max(wait, 0) / 2)
+
+
 def admit(state_dir, ledger, gb, budget, end, entry, serial=False, starve_secs=None):
     gb, said, stale, me = min(gb, budget), False, [], str(os.getpid())
     if starve_secs is None:
-        starve_secs = env_float("CAPPED_RUN_STARVE_SECS", DEFAULT_STARVE_SECS)
+        starve_secs = env_float("CAPPED_RUN_STARVE_SECS", default_starve_secs(end - time.time()))
     with ledger_lock(ledger):
         held = read_ledger(ledger)
         held[me] = dict(entry, gb=gb, serial=bool(serial), waiting=True, arrived=time.time())

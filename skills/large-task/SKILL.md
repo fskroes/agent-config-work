@@ -56,14 +56,14 @@ Invoke after a `large` triage (or splittable `medium`) and after every compactio
 
 5. **Stall rule.** If 3 consecutive rounds of a unit show no improvement (comparing `/tmp/<task>/critique/`), stop and report BLOCKED with approach taken, recurring findings, and 1-2 alternative approaches. Check `critic_log.py count` before every round (exit 1 stops the loop).
 
-6. **Evidence.** Store critic artifacts under `/tmp/<task>/critique/` and cite exact paths in the final report.
+6. **Evidence.** Store critic artifacts under `/tmp/<task>/critique/` and cite exact paths in the final report. `.decisions/` rows cannot cite them: copy a needed one into the repo first, or cite the commit.
 
 **Budget and log.** Default critic budget: `ceil(2 * units / 0.7)` (plus verify runs and extra critic runs; override via `agent.criticBudget`). Log every run and check budget before starting:
 
 ```bash
 python3 ~/.claude/agent-metrics/critic_log.py add --task <slug> --kind claude|claude-alt|antigravity|verify \
     --verdict PASS|FAIL --findings N --confirmed N --unique N --round R --repeats N --followups N \
-    --unit <unit> --severity-high N --severity-medium N --severity-low N
+    --unit <unit> --severity-high N --severity-medium N --severity-low N   # severities of confirmed findings only, follow-ups left out
 python3 ~/.claude/agent-metrics/critic_log.py count --task <slug> --unit <unit> --budget <n> --round <next round>
 ```
 
