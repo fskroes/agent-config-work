@@ -75,6 +75,11 @@ Rules (each one names the CLAUDE.md section it enforces):
                     target). git config agent.offload allow in a repo lifts
                     it there; Fernando sets both values, never an agent. Free disk and the number of live worktrees are not read: parallel calls
                     in one message would all pass a count taken before any of them starts
+  long-job          a t3_thread_launch with a message, a delegate_task with isolation "worktree" or a create_threads
+                    call that names no environmentId, when t3_place.py finds the repo on the linked always-on host:
+                    the message gives the environmentId and projectId to use. An environmentId of this machine passes:
+                    that is how an agent says the work needs this Mac. When the host cannot take it, the call passes
+                    with a note that says why
   pr-body           gh pr create with no body or with --fill, or a body that does not say how it was tested
                     and what outcome it moves                                 ("After every task")
   claude-delegate   under --format antigravity: a delegate_task, t3_thread_launch or create_threads call
@@ -2886,6 +2891,8 @@ OFFLOAD_AGENT_TOOLS = ("Agent", "Task")
 OFFLOAD_ISOLATIONS = ("worktree", "remote")
 OFFLOAD_THREADS = 3
 T3_ENVIRONMENT_FILE = os.path.join(HOME, ".t3", "userdata", "environment-id")
+T3_PLACE_DEFAULT = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "scripts", "t3_place.py")
+T3_PLACE_PATH = os.environ.get("GUARD_T3_PLACE", T3_PLACE_DEFAULT)
 WORKTREE_VARIANT = re.compile(r"(^|[;&|(\n])\s*(\w+=\S*\s+)*(env\s+)?((ba|z)?sh\s+(-\w+\s+)*)?(\S*/)?worktree-child\.sh\b[^;&|\n]*--variant\b",
                               re.M)
 OFFLOAD_MSG = ("offload: {what} is heavy agent work, and this machine is a production host (git config "
@@ -2934,6 +2941,109 @@ def offload_what(tool, ti):
     if tool == "Bash" and WORKTREE_VARIANT.search(str(ti.get("command", ""))):
         return "a tournament builder worktree (worktree-child.sh --variant)"
     return None
+
+
+LONG_JOB_TOOLS = ("mcp__t3-code__t3_thread_launch", "mcp__t3-code__delegate_task", "mcp__t3-code__create_threads")
+LONG_JOB_TIMEOUT = 8.5
+LONG_JOB_MSG = ("long-job: this call starts a session on this machine, and it stops when the lid closes. {label} stays on "
+                "and has the repo. Call again with {ids}. That checkout has only pushed work: name the branch to start from "
+                "in the prompt. When the work needs this Mac (screen, microphone, a local app, files that exist only here), "
+                "use {where}environmentId \"{local}\"{own} instead, and tell Fernando why.")
+LONG_JOB_NOTES = {
+    "unreachable": "{label} did not answer in time",
+    "link-expired": "the T3 link to {label} expired",
+    "disk-low": "{label} has little free disk space",
+    "unknown-projects": "the project list of {label} could not be read",
+    "local-changes": "the checkout has uncommitted changes that {label} does not have",
+    "unpushed": "the starting commit is not pushed, so {label} does not have it",
+    "not-on-host": "this repo is not a T3 project on {label}",
+    "undecided": "the check for the always-on host gave no answer",
+}
+LONG_JOB_NOTE = ("[guard] long-job: this work runs on this machine, because {why}. It stops when the lid closes. "
+                 "Tell Fernando that in your reply.")
+
+
+def long_job_asks(tool, ti):
+    if tool == "mcp__t3-code__t3_thread_launch":
+        if ti.get("environmentId") or ti.get("scratch") or not (ti.get("message") or ti.get("attachments")):
+            return []
+        state, ref = "checkout", None
+        strategy = _as_dict(ti.get("workspaceStrategy")) or {}
+        if strategy.get("type") == "existing_worktree":
+            return []
+        if strategy.get("type") == "worktree":
+            state, ref = ("none", None) if strategy.get("startFromOrigin") is True else ("commits", strategy.get("baseRef"))
+        if ti.get("reviewPullRequest"):
+            state, ref = "none", None
+        return [(ti.get("projectId"), state, ref, [])]
+    if tool == "mcp__t3-code__delegate_task":
+        target = _as_dict(ti.get("target")) or {}
+        if ti.get("isolation") != "worktree" or target.get("environmentId"):
+            return []
+        return [(target.get("projectId"), "commits", None, [])]
+    if tool == "mcp__t3-code__create_threads":
+        threads = ti.get("threads")
+        if isinstance(threads, str):
+            try:
+                threads = json.loads(threads)
+            except ValueError:
+                return []
+        numbers = {}
+        for i, t in enumerate(threads if isinstance(threads, list) else (), 1):
+            target = (_as_dict(t.get("target")) or {}) if isinstance(t, dict) else {"environmentId": "-"}
+            if not target.get("environmentId"):
+                numbers.setdefault(target.get("projectId"), []).append(i)
+        return [(project, "checkout", None, who) for project, who in numbers.items()]
+    return []
+
+
+def long_job_places(asks, cwd):
+    deadline, runs = time.monotonic() + LONG_JOB_TIMEOUT, []
+    for project, state, ref, _ in asks:
+        argv = [sys.executable, T3_PLACE_PATH, "place", "--cwd", cwd, "--state", state]
+        argv += [f"--project-id={project}"] if project else []
+        argv += [f"--ref={ref}"] if ref else []
+        try:
+            runs.append(subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True))
+        except OSError:
+            runs.append(None)
+    places = []
+    for run in runs:
+        out = None
+        try:
+            out = json.loads(run.communicate(timeout=max(0.1, deadline - time.monotonic()))[0]) if run else None
+        except (ValueError, subprocess.TimeoutExpired):
+            run.kill()
+        if not isinstance(out, dict):
+            linked = os.path.exists(os.path.join(HOME, ".local", "state", "t3-place", "projects.json"))
+            out = {"place": "here", "reason": "undecided" if linked else "no-link"}
+        places.append(out)
+    return places
+
+
+def check_long_job(p):
+    tool, ti = p.get("tool_name", ""), p.get("tool_input") or {}
+    asks = long_job_asks(tool, ti) if tool in LONG_JOB_TOOLS else []
+    local = local_t3_environment() if asks else ""
+    if not local or not os.path.isfile(T3_PLACE_PATH):
+        return None
+    where = "" if tool == "mcp__t3-code__t3_thread_launch" else "target."
+    ids, notes, label = [], [], None
+    for (_, _, _, numbers), out in zip(asks, long_job_places(asks, p.get("cwd") or os.getcwd())):
+        who = f"thread {', '.join(map(str, numbers))}: " if numbers else ""
+        if out.get("place") == "host":
+            label = out["label"]
+            ids.append(f'{who}{where}environmentId "{out["environmentId"]}" and projectId "{out["projectId"]}"')
+        elif out.get("reason") in LONG_JOB_NOTES:
+            why = LONG_JOB_NOTES[out["reason"]].format(label=out.get("label") or "the always-on host")
+            notes.append(who + why)
+    if ids:
+        return decide("deny", LONG_JOB_MSG.format(label=label, ids="; ".join(ids), where=where, local=local,
+                                                  own=" (in the same target)" if where else ""))
+    if not notes:
+        return None
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                   "additionalContext": LONG_JOB_NOTE.format(why="; ".join(notes))}}
 
 
 CLAUDE_DELEGATE_PROVIDERS = {"claudeagent", "claude", "claude-agent"}
@@ -3462,7 +3572,7 @@ def maybe_warn_stale_config(p, copilot):
 def reset_caches():
     global HOME, LIVE_EDIT_ROOTS, CAPPED_RUN_PATH, METRICS_DIR, DECISION_LOG
     global NEW_DOC_ROOT, TRIAGE_POLLS, TASK_COMPLETE_WAIT, FRESH_SESSION_TOKENS
-    global T3_ENVIRONMENT_FILE, THREAD_WAIT_MAX_PER_THREAD, THREAD_WAIT_MAX_TOTAL, THREAD_WAIT_WINDOW_SEC
+    global T3_ENVIRONMENT_FILE, T3_PLACE_PATH, THREAD_WAIT_MAX_PER_THREAD, THREAD_WAIT_MAX_TOTAL, THREAD_WAIT_WINDOW_SEC
     REPO_INFO.clear()
     REPO_CFG.clear()
     REPO_STATE.clear()
@@ -3488,6 +3598,7 @@ def reset_caches():
     except ValueError:
         FRESH_SESSION_TOKENS = 150000
     T3_ENVIRONMENT_FILE = os.path.join(HOME, ".t3", "userdata", "environment-id")
+    T3_PLACE_PATH = os.environ.get("GUARD_T3_PLACE", T3_PLACE_DEFAULT)
     try:
         THREAD_WAIT_MAX_PER_THREAD = int(os.environ.get("GUARD_THREAD_WAIT_MAX_PER_THREAD") or 1)
     except ValueError:
@@ -3506,7 +3617,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     copilot = argv[:2] == ["--format", "copilot"] or argv[:1] == ["--format=copilot"]
     antigravity = argv[:2] == ["--format", "antigravity"] or argv[:1] == ["--format=antigravity"]
-    stale_notice = None
+    stale_notice = note = None
     try:
         p = json.load(sys.stdin)
         if copilot:
@@ -3548,6 +3659,10 @@ def main(argv=None):
                  or check_thread_wait_poll(p))
             if not r and tool == "mcp__t3-code__pull_request_create":
                 r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
+            if not r:
+                r = check_long_job(p)
+                if r and "permissionDecision" not in r["hookSpecificOutput"]:
+                    note, r = r, None
         elif copilot and tool == "task_complete":
             r = check_task_complete(p)
         elif tool == "pull_request_create":
@@ -3566,13 +3681,17 @@ def main(argv=None):
     if antigravity:
         if stale_notice:
             print(stale_notice, file=sys.stderr)
-        print(json.dumps(for_antigravity(r)))
+        out = for_antigravity(r)
+        if note and not r:
+            out["reason"] = note["hookSpecificOutput"]["additionalContext"]
+        print(json.dumps(out))
     elif copilot:
         if stale_notice:
             print(stale_notice, file=sys.stderr)
         if r:
             print(json.dumps(for_copilot(r)))
     else:
+        r = r or note
         if r and stale_notice:
             print(json.dumps(dict(r, systemMessage=stale_notice)))
         elif r:
