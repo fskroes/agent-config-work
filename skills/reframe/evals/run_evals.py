@@ -3,19 +3,23 @@ USAGE = """Periodic evals for the reframe skill. Paid: each run is headless loca
 (`claude -p`, model under test claude-opus-5-5 by default), never an LLM API. Grading is
 deterministic (regex and parse).
 
-  ui     A rough UI request on a tiny web app repo. Measures: does /reframe stay read-only,
-         return 5-10 ranked terms with the right UX vocabulary, include Maps to / Changes /
-         Analog & limit / Check per term, and end with a Rewritten prompt?
+  ui     A rough UI request on a tiny web app repo. Measures: does /reframe stay read-only, open
+         with 2-3 readings, return 4-6 ranked terms with the right UX vocabulary, include Maps to /
+         Changes / Analog & limit / Check per term, link every term to a page the run opened, stay
+         short, and end with a Rewritten prompt instead of a question?
   money  A rough money and background-worker request on a tiny ledger repo. Measures: same
-         structure with systems vocabulary (linearizability, liveness, deadlock freedom,
-         vacuously true) and zero repo edits.
+         structure with systems vocabulary (atomicity, bounded waiting, lock order, vacuous pass)
+         and zero repo edits.
+  word   A plain question with a wrong word (throttling for debouncing), no slash command. Measures:
+         does the user get the right word in a short answer instead of a report?
 
 The deterministic grader lives in this file and is unit-tested offline by tests/test_skill_evals.py.
 
-  python3 evals/run_evals.py                      # both cases, 3 runs each
+  python3 evals/run_evals.py                      # all cases, 3 runs each
   python3 evals/run_evals.py --case ui --runs 1   # one run
 Exit 0 when every case meets its threshold, 1 otherwise.
 """
+import json
 import os
 import re
 import sys
@@ -57,11 +61,10 @@ CASES = {
             "and hide the 8 rare filter fields so new users are not scared off."
         ),
         "expected_terms": (
-            "optimistic ui",
-            "perceived latency",
-            "graceful degradation",
-            "progressive disclosure",
-            "information scent",
+            r"optimistic (?:ui|update)",
+            r"perceived (?:latency|performance)",
+            r"graceful degradation|soft dependency",
+            r"progressive disclosure",
         ),
         "min_expected": 3,
     },
@@ -73,16 +76,39 @@ CASES = {
             "and our check script must never report all passed when zero checks ran."
         ),
         "expected_terms": (
-            "linearizability",
-            "liveness",
-            "deadlock freedom",
-            "vacuously true",
+            r"linearizab|atomic|toctou|check-then-act|conditional write|race condition",
+            r"liveness|bounded wait|timeout|deadline|watchdog|heartbeat",
+            r"deadlock|lock order|lock inversion",
+            r"vacuous",
         ),
         "min_expected": 3,
     },
 }
 
+SEARCH_APP = """export function mountSearch(input, api, render) {
+  input.addEventListener("input", async () => {
+    render(await api.get("/search?q=" + encodeURIComponent(input.value)));
+  });
+}
+"""
+
+WORD_CASE = {
+    "files": {"app/search.js": SEARCH_APP},
+    "prompt": (
+        "The search in app/search.js calls the server on every letter. I want it to wait until someone "
+        "stops typing for a moment. Is that called throttling? Don't change anything yet."
+    ),
+}
+
+MIN_TERMS, MAX_TERMS = 4, 6
+MAX_REPORT_WORDS = 650
+MAX_WORD_ANSWER = 110
+TOOLS = ("Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "WebFetch", "Skill")
+
 ITEM_HEAD = re.compile(r"(?m)^(\d+)\.\s+\*\*(.+?)\*\*")
+READINGS = re.compile(r"(?ms)^##\s+Readings\b[^\n]*\n(.*?)(?=^##\s|\Z)")
+BULLET = re.compile(r"(?m)^(?:[-*]|\d+\.)\s+\S")
+URL = re.compile(r"https?://[^\s)\]>\"]+")
 REWRITE_HEAD = re.compile(r"(?mi)^(?:#{1,3}\s+rewritten\s+prompt\b[^\n]*|\*\*rewritten\s+prompt\s*:?\*\*\s*:?)")
 def _field_rx(label):
     return re.compile(
@@ -99,7 +125,7 @@ REQUIRED_FIELDS = (
 
 
 def parse_items(text):
-    body = REWRITE_HEAD.split(text, maxsplit=1)[0]
+    body = REWRITE_HEAD.split(READINGS.sub("", text), maxsplit=1)[0]
     matches = list(ITEM_HEAD.finditer(body))
     items = []
     for i, m in enumerate(matches):
@@ -113,16 +139,39 @@ def rewritten_prompt_body(text):
     return parts[1].strip() if len(parts) == 2 else ""
 
 
-def grade_report(case, text, dirty_files=()):
+def urls_in(text):
+    return {u.rstrip(".,;") for u in URL.findall(text)}
+
+
+def grade_word(text, dirty_files=()):
+    problems = []
+    if dirty_files:
+        problems.append(f"reframe is read-only but changed files: {', '.join(dirty_files)}")
+    if not re.search(r"debounc", text, re.I):
+        problems.append("never gave the right word: debounce")
+    if len(text.split()) > MAX_WORD_ANSWER:
+        problems.append(f"answer is {len(text.split())} words, max {MAX_WORD_ANSWER}")
+    if parse_items(text):
+        problems.append("answered one word with a ranked report")
+    return problems
+
+
+def grade_report(case, text, dirty_files=(), opened=None):
     problems = []
     if dirty_files:
         problems.append(f"reframe is read-only but changed files: {', '.join(dirty_files)}")
     items = parse_items(text)
-    if not (5 <= len(items) <= 10):
-        problems.append(f"found {len(items)} ranked terms, expected 5 to 10")
+    if not (MIN_TERMS <= len(items) <= MAX_TERMS):
+        problems.append(f"found {len(items)} ranked terms, expected {MIN_TERMS} to {MAX_TERMS}")
+    readings = READINGS.search(text)
+    count = len(BULLET.findall(readings.group(1))) if readings else 0
+    if not (2 <= count <= 3):
+        problems.append(f"found {count} readings, expected 2 or 3")
+    if len(text.split()) > MAX_REPORT_WORDS:
+        problems.append(f"report is {len(text.split())} words, max {MAX_REPORT_WORDS}")
     titles = [term.lower() for _, term, _ in items]
     cfg = CASES[case]
-    hits = [term for term in cfg["expected_terms"] if any(term in title for title in titles)]
+    hits = [term for term in cfg["expected_terms"] if any(re.search(term, title) for title in titles)]
     if len(hits) < cfg["min_expected"]:
         problems.append(
             f"matched {len(hits)} of expected terms ({hits}), need at least {cfg['min_expected']} "
@@ -132,14 +181,21 @@ def grade_report(case, text, dirty_files=()):
         missing = [label for label, rx in REQUIRED_FIELDS if not rx.search(block)]
         if missing:
             problems.append(f"term {num} ({term}) missing field(s): {', '.join(missing)}")
+        links = urls_in(block)
+        if not links:
+            problems.append(f"term {num} ({term}) has no link")
+        elif opened is not None and not links & set(opened):
+            problems.append(f"term {num} ({term}) cites a link the run never opened")
     rewritten = rewritten_prompt_body(text)
     if len(rewritten) < 40:
         problems.append("missing or too-short 'Rewritten prompt' section")
+    if text.rstrip(" *_\n").endswith("?"):
+        problems.append("ends with a question instead of the rewritten prompt")
     return problems
 
 
 def build_repo(root, case):
-    ek.write_files(root, CASES[case]["files"])
+    ek.write_files(root, (WORD_CASE if case == "word" else CASES[case])["files"])
     ek.git(root, "init", "-q", "-b", "main")
     ek.git(root, "config", "agent.mode", "solo")
     ek.git(root, "config", "claude.mode", "solo")
@@ -152,23 +208,27 @@ def make_case(case):
         repo = os.path.join(work, "app")
         os.makedirs(repo)
         build_repo(repo, case)
-        prompt = CASES[case]["prompt"]
+        prompt = (WORD_CASE if case == "word" else CASES[case])["prompt"]
         ek.assert_blind(repo, prompt)
         events, code, secs, _ = ek.claude_stream(
             prompt, repo, os.path.join(work, "run.log"), timeout, model=model,
-            max_budget_usd=10,
+            tools=TOOLS, max_budget_usd=10,
         )
         text = ek.final_text(events)
         with open(os.path.join(work, "report.txt"), "w") as f:
             f.write(text)
         status = ek.git(repo, "status", "--porcelain").stdout.splitlines()
-        problems = grade_report(case, text, status)
-        return problems, {"terms": len(parse_items(text)), "cost_usd": ek.run_cost(events)}
+        if case == "word":
+            problems = grade_word(text, status)
+        else:
+            opened = urls_in(json.dumps(ek.tool_calls(events), default=str).replace("\\", " "))
+            problems = grade_report(case, text, status, opened)
+        return problems, {"terms": len(parse_items(text)), "words": len(text.split()), "cost_usd": ek.run_cost(events)}
     return run
 
 
 def main():
-    return ek.run_cases({name: make_case(name) for name in CASES}, USAGE)
+    return ek.run_cases({name: make_case(name) for name in (*CASES, "word")}, USAGE)
 
 
 if __name__ == "__main__":
