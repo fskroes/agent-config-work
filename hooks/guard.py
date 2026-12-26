@@ -3225,6 +3225,14 @@ def for_copilot(r):
     return out
 
 
+TEMP_ROOTS = ("/tmp", "/private/tmp", "/var/folders", os.environ.get("TMPDIR"), os.environ.get("CLAUDE_CODE_TMPDIR"))
+
+
+def in_temp_dir(path):
+    real = os.path.realpath(path) + os.sep
+    return any(real.startswith(os.path.realpath(root).rstrip(os.sep) + os.sep) for root in TEMP_ROOTS if root)
+
+
 def log_decision(r, tool, cwd, agent):
     try:
         if not os.environ.get("GUARD_LOG") and not os.path.isdir(METRICS_DIR):
@@ -3232,6 +3240,8 @@ def log_decision(r, tool, cwd, agent):
         out = r["hookSpecificOutput"]
         rule = out["permissionDecisionReason"].replace("[guard] ", "", 1).split(":", 1)[0]
         common = repo_info(cwd)[2] if cwd else None
+        if common and not os.environ.get("GUARD_LOG") and in_temp_dir(common) and not in_temp_dir(DECISION_LOG):
+            return
         repo = os.path.basename(os.path.dirname(common)) if common else ""
         line = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "rule": rule,
                 "decision": out["permissionDecision"], "tool": tool, "agent": agent, "repo": repo}
