@@ -42,6 +42,15 @@ PASS_STATUSES = {"pass", "passed", "ok"}
 FAIL_STATUSES = {"fail", "failed", "error"}
 SKIP_STATUSES = {"skip", "skipped"}
 COVERAGE_COUNT_KEYS = ("surfaces", "count", "checked", "total")
+SHAPE_ORDER = ("web", "api", "cli", "native", "daemon")
+CLI_SPEC_PATHS = ("cli-spec.json", "scripts/cli-spec.json")
+WEB_DEPS = frozenset(("next", "vite", "astro", "react", "react-dom", "vue", "svelte", "@sveltejs/kit",
+                      "@remix-run/react", "@angular/core", "solid-js"))
+API_DEPS = frozenset(("express", "fastify", "hono", "koa", "@hapi/hapi", "@nestjs/core", "ws"))
+WEB_CONFIGS = ("next.config.js", "next.config.mjs", "next.config.ts", "vite.config.js", "vite.config.ts",
+               "vite.config.mjs", "astro.config.mjs", "astro.config.ts", "svelte.config.js", "nuxt.config.ts")
+LAUNCHD_DIRS = ("launchd", "scripts")
+CODE_EXTS = frozenset((".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rb", ".rs", ".swift"))
 
 
 def git(repo: Path, *args: str) -> str:
@@ -69,6 +78,109 @@ def _read(p: Path, limit: int = 200_000) -> str:
         return ""
 
 
+def _is_launchd_plist(p: Path) -> bool:
+    text = _read(p, 8192)
+    return "<key>ProgramArguments</key>" in text or "<key>KeepAlive</key>" in text
+
+
+def _launchd_plists(repo: Path) -> list[Path]:
+    out: list[Path] = []
+    for d in [repo] + [repo / name for name in LAUNCHD_DIRS if (repo / name).is_dir()]:
+        for p in sorted(d.glob("*.plist")):
+            if p.is_file() and _is_launchd_plist(p):
+                out.append(p)
+    return out
+
+
+def _exec_bins(repo: Path) -> list[Path]:
+    bin_dir = repo / "bin"
+    if not bin_dir.is_dir():
+        return []
+    return [p for p in sorted(bin_dir.iterdir()) if p.is_file() and not p.name.startswith(".") and os.access(p, os.X_OK)]
+
+
+def _swift_executables(repo: Path) -> list[tuple[Path, str]]:
+    found: list[tuple[Path, str]] = []
+    candidates = [repo / "Package.swift"] + [p for p in sorted(repo.glob("*/Package.swift"))
+                                             if not p.parent.name.startswith(".") and p.parent.name != "node_modules"]
+    for p in candidates:
+        if not p.is_file():
+            continue
+        text = _read(p)
+        if ".executable(" in text or "executableTarget(" in text:
+            found.append((p, text))
+    return found
+
+
+def find_cli_spec(repo: Path) -> Path | None:
+    for rel in CLI_SPEC_PATHS:
+        p = repo / rel
+        if p.is_file():
+            return p
+    return None
+
+
+def _is_str_list(val: object) -> bool:
+    return isinstance(val, list) and all(isinstance(x, str) for x in val)
+
+
+def cli_spec_problems(spec_path: Path, repo: Path) -> list[str]:
+    rel = str(spec_path.relative_to(repo))
+    try:
+        spec = json.loads(_read(spec_path))
+    except ValueError as e:
+        return [f"{rel}: invalid JSON ({e})"]
+    if not isinstance(spec, dict):
+        return [f"{rel}: spec must be a JSON object"]
+    out: list[str] = []
+    cmd = spec.get("command")
+    if isinstance(cmd, str):
+        cmd_ok = bool(cmd.strip())
+    elif isinstance(cmd, list):
+        cmd_ok = bool(cmd) and all(isinstance(c, str) and c for c in cmd)
+    else:
+        cmd_ok = False
+    if not cmd_ok:
+        out.append(f'{rel}: "command" must be a non-empty list of strings or a string')
+    reads = spec.get("reads")
+    if not isinstance(reads, list) or not reads:
+        out.append(f'{rel}: "reads" needs at least one entry')
+    else:
+        for i, e in enumerate(reads):
+            if not isinstance(e, dict) or not _is_str_list(e.get("cmd")) or not e.get("cmd"):
+                out.append(f'{rel}: reads[{i}] needs a non-empty "cmd" list of strings')
+            elif "args" in e and not _is_str_list(e["args"]):
+                out.append(f'{rel}: reads[{i}].args must be a list of strings')
+    writes = spec.get("writes", [])
+    if not isinstance(writes, list):
+        out.append(f'{rel}: "writes" must be a list')
+    else:
+        for i, e in enumerate(writes):
+            if not isinstance(e, dict) or not _is_str_list(e.get("cmd")) or not e.get("cmd"):
+                out.append(f'{rel}: writes[{i}] needs a non-empty "cmd" list of strings')
+            elif "args" in e and not _is_str_list(e["args"]):
+                out.append(f'{rel}: writes[{i}].args must be a list of strings')
+    setup = spec.get("setup", [])
+    if not isinstance(setup, list) or not all(_is_str_list(s) for s in setup):
+        out.append(f'{rel}: "setup" must be a list of string lists')
+    env = spec.get("env")
+    if env is not None and not isinstance(env, dict):
+        out.append(f'{rel}: "env" must be an object')
+    elif spec.get("allow_writes"):
+        uses_tmp = any("{tmp}" in str(v) for v in (env or {}).values())
+        sandbox = spec.get("sandbox")
+        if not uses_tmp and not (isinstance(sandbox, str) and sandbox.strip()):
+            out.append(f'{rel}: "allow_writes" is true without "{{tmp}}" in env or a non-empty "sandbox"')
+    return out
+
+
+def _scan_roots(repo: Path) -> list[Path]:
+    roots = [repo] + [repo / d for d in ("web", "frontend", "backend", "client", "server", "site")
+                      if (repo / d).is_dir()]
+    roots += [d for base in ("services", "apps", "packages") for d in sorted((repo / base).glob("*")) if d.is_dir()]
+    return roots
+
+
 def runtime_markers(repo: Path) -> list[str]:
     found: list[str] = []
 
@@ -90,25 +202,27 @@ def runtime_markers(repo: Path) -> list[str]:
         if re.search(r"^\[(project\.scripts|tool\.poetry\.scripts)\]", _read(p), re.M):
             found.append(f"{p.relative_to(repo)} [project.scripts]")
 
-    roots = [repo] + [repo / d for d in ("web", "frontend", "backend", "client", "server", "site")
-                      if (repo / d).is_dir()]
-    roots += [d for base in ("services", "apps", "packages") for d in sorted((repo / base).glob("*")) if d.is_dir()]
-    for d in roots:
+    for d in _scan_roots(repo):
         if (d / "package.json").is_file():
             pkg(d / "package.json")
         if (d / "pyproject.toml").is_file():
             pyproject(d / "pyproject.toml")
+        for cfg in WEB_CONFIGS:
+            if (d / cfg).is_file():
+                found.append(str((d / cfg).relative_to(repo)))
     for name in ("manage.py", "app.py", "server.py", "main.py", "wsgi.py", "asgi.py", "Procfile", "Dockerfile",
                  "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml", "config.ru",
                  "index.html"):
         if (repo / name).is_file():
             found.append(name)
-    swift = _read(repo / "Package.swift")
-    if ".executable(" in swift or "executableTarget(" in swift:
-        found.append("Package.swift executable")
-    xcode = sorted(repo.glob("*.xcodeproj")) + sorted(repo.glob("*/*.xcodeproj"))
+    for swift_path, _ in _swift_executables(repo):
+        found.append(f"{swift_path.relative_to(repo)} executable")
+    xcode = sorted(repo.glob("*.xcodeproj")) + sorted(repo.glob("*/*.xcodeproj")) + sorted(repo.glob("*/*/*.xcodeproj"))
     if xcode:
         found.append(str(xcode[0].relative_to(repo)))
+    elif any((repo / rel).is_file() for rel in ("project.yml",)) or sorted(repo.glob("ios/*/project.yml")):
+        yp = repo / "project.yml" if (repo / "project.yml").is_file() else sorted(repo.glob("ios/*/project.yml"))[0]
+        found.append(str(yp.relative_to(repo)))
     if (repo / "go.mod").is_file() and ((repo / "main.go").is_file() or any(repo.glob("cmd/*/main.go"))):
         found.append("go.mod main")
     cargo = _read(repo / "Cargo.toml")
@@ -118,7 +232,92 @@ def runtime_markers(repo: Path) -> list[str]:
         text = _read(repo / build)
         if "spring-boot" in text or re.search(r"\bapplication\b", text):
             found.append(f"{build} application")
+    for plist in _launchd_plists(repo):
+        found.append(str(plist.relative_to(repo)))
+    bins = _exec_bins(repo)
+    if bins:
+        found.append(f"bin/{bins[0].name}")
+    cli_spec = find_cli_spec(repo)
+    if cli_spec:
+        found.append(str(cli_spec.relative_to(repo)))
     return found
+
+
+def detect_shapes(repo: Path) -> list[str]:
+    shapes: set[str] = set()
+    for d in _scan_roots(repo):
+        pj = d / "package.json"
+        if pj.is_file():
+            try:
+                data = json.loads(_read(pj))
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+                deps = set()
+                for key in ("dependencies", "devDependencies"):
+                    if isinstance(data.get(key), dict):
+                        deps |= set(data[key].keys())
+                if data.get("bin"):
+                    shapes.add("cli")
+                has_web_dep = bool(deps & WEB_DEPS)
+                has_api_dep = bool(deps & API_DEPS)
+                dir_name = d.name if d != repo else ""
+                has_run_script = any(k in scripts for k in ("start", "dev", "serve", "preview"))
+                if (has_web_dep and has_run_script) or (dir_name in ("web", "frontend", "site", "client") and has_run_script):
+                    shapes.add("web")
+                if (has_api_dep and has_run_script) or (dir_name in ("server", "backend") and has_run_script):
+                    shapes.add("api")
+                elif has_run_script and not has_web_dep and dir_name not in ("web", "frontend", "site", "client"):
+                    if any(k in scripts for k in ("start", "serve")):
+                        shapes.add("api")
+                    else:
+                        shapes.add("web")
+        py = d / "pyproject.toml"
+        if py.is_file() and re.search(r"^\[(project\.scripts|tool\.poetry\.scripts)\]", _read(py), re.M):
+            shapes.add("cli")
+        if any((d / cfg).is_file() for cfg in WEB_CONFIGS):
+            shapes.add("web")
+        if (d / "index.html").is_file() and (d == repo or d.name in ("web", "frontend", "client") or pj.is_file()):
+            shapes.add("web")
+
+    if any((repo / name).is_file() for name in ("manage.py", "app.py", "server.py", "wsgi.py", "asgi.py",
+                                                "config.ru", "Dockerfile", "docker-compose.yml",
+                                                "docker-compose.yaml", "compose.yml", "compose.yaml")):
+        shapes.add("api")
+    api_dir = repo / "api"
+    if api_dir.is_dir() and any(p.is_file() and p.suffix in CODE_EXTS for p in api_dir.iterdir()):
+        shapes.add("api")
+    if any((repo / name).is_file() for name in ("openapi.json", "openapi.yaml")) or any(
+            repo.glob("contracts/*/openapi.*")):
+        shapes.add("api")
+    for build in ("pom.xml", "build.gradle", "build.gradle.kts"):
+        text = _read(repo / build)
+        if "spring-boot" in text or re.search(r"\bapplication\b", text):
+            shapes.add("api")
+
+    if (repo / "main.py").is_file() or _exec_bins(repo) or find_cli_spec(repo):
+        shapes.add("cli")
+    if (repo / "go.mod").is_file() and ((repo / "main.go").is_file() or any(repo.glob("cmd/*/main.go"))):
+        shapes.add("cli")
+    cargo = _read(repo / "Cargo.toml")
+    if cargo and ("[[bin]]" in cargo or (repo / "src" / "main.rs").is_file()):
+        shapes.add("cli")
+
+    if (sorted(repo.glob("*.xcodeproj")) or sorted(repo.glob("*/*.xcodeproj"))
+            or sorted(repo.glob("*/*/*.xcodeproj")) or (repo / "project.yml").is_file()
+            or sorted(repo.glob("ios/*/project.yml"))):
+        shapes.add("native")
+    for swift_path, text in _swift_executables(repo):
+        is_apple_app = (".macOS(" in text or ".iOS(" in text or "SwiftUI" in text or "AppKit" in text
+                        or "UIKit" in text or (swift_path.parent / "Info.plist").is_file()
+                        or swift_path.parent.name == "App")
+        shapes.add("native" if is_apple_app else "cli")
+
+    if (repo / "Procfile").is_file() or _launchd_plists(repo):
+        shapes.add("daemon")
+
+    return [s for s in SHAPE_ORDER if s in shapes]
 
 
 def find_skills(repo: Path) -> list[Path]:
@@ -165,11 +364,61 @@ def verify_cmd(repo: Path, cfg: dict[str, str] | None = None) -> str:
     return agent_config.pick(cfg, "verifyCmd") or DEFAULT_CMD
 
 
-def static_check(repo: Path, cfg: dict[str, str] | None = None) -> dict:
+def shape_warnings(repo: Path, shapes: list[str], script: Path, helpers: list[str],
+                   cli_spec: Path | None) -> list[str]:
+    if not shapes:
+        return []
+    parts = [_read(script)]
+    for rel in helpers:
+        p = repo / rel
+        if p.suffix in CODE_SUFFIXES and p.is_file():
+            parts.append(_read(p))
+    src = "\n".join(parts).lower()
+    rel_script = str(script.relative_to(repo))
+    playtest_has_browser = False
+    if (repo / playtest.CONFIG).is_file():
+        try:
+            pt_data = json.loads(_read(repo / playtest.CONFIG))
+            playtest_has_browser = isinstance(pt_data, dict) and bool(pt_data.get("browser"))
+        except ValueError:
+            pass
+
+    out: list[str] = []
+    if "cli" in shapes:
+        if cli_spec is not None:
+            rel_spec = str(cli_spec.relative_to(repo))
+            if "check_cli" not in src and cli_spec.name.lower() not in src:
+                out.append(f"cli shape has {rel_spec} but {rel_script} never runs check_cli.py")
+        else:
+            out.append(f"cli shape has no {CLI_SPEC_PATHS[0]} (add one so check_cli.py checks --help, --json, and --dry-run)")
+    if "native" in shapes:
+        if not re.search(r"\b(?:swift\s+test|core|unit|package|headless|socket|ping|pytest)\b", src):
+            out.append(f"native shape has no fast headless core/package check in {rel_script} separate from UI checks")
+    if "web" in shapes:
+        if not playtest_has_browser and not re.search(
+                r"\b(?:chrome|chromium|playwright|puppeteer|cdp|headless|browser|playtest|aria|screenshot|webdriver|safari|webkit)\b",
+                src):
+            out.append(f"web shape has no browser/ARIA driver check in {rel_script} or scripts/playtest.json")
+    if "daemon" in shapes:
+        if not re.search(r"\b(?:health|ping|socket|ctl|check_cli|127\.0\.0\.1|localhost|launchd|plist|cron|job)\b", src):
+            out.append(f"daemon shape has no local health/state control check in {rel_script}")
+    if "api" in shapes:
+        if not re.search(r"\b(?:http|https|127\.0\.0\.1|localhost|curl|fetch|urllib|route|openapi|endpoint|port)\b", src):
+            out.append(f"api shape has no local HTTP/route check in {rel_script}")
+    return out
+
+
+def static_check(repo: Path, cfg: dict[str, str] | None = None, strict_shapes: bool = False) -> dict:
     problems: list[str] = []
+    warnings: list[str] = []
     skills = find_skills(repo)
     cmd = verify_cmd(repo, cfg)
-    result = {"repo": str(repo), "skill": None, "verify_cmd": cmd, "problems": problems}
+    shapes = detect_shapes(repo)
+    cli_spec = find_cli_spec(repo)
+    result = {"repo": str(repo), "skill": None, "verify_cmd": cmd, "shapes": shapes,
+              "problems": problems, "warnings": warnings}
+    if cli_spec is not None:
+        problems.extend(cli_spec_problems(cli_spec, repo))
     if not skills:
         problems.append("no .claude/skills/verify-<app>/SKILL.md")
         return result
@@ -227,6 +476,9 @@ def static_check(repo: Path, cfg: dict[str, str] | None = None) -> dict:
             playtest.load_config(repo)
         except playtest.ConfigError as e:
             problems.append(str(e))
+    warnings.extend(shape_warnings(repo, shapes, path, helpers, cli_spec))
+    if strict_shapes:
+        problems.extend(warnings)
     return result
 
 
@@ -455,14 +707,14 @@ def is_mine(cfg: dict[str, str]) -> bool:
     return not owner or not mine or owner in mine
 
 
-def scan(base: Path) -> list[dict]:
+def scan(base: Path, strict_shapes: bool = False) -> list[dict]:
     rows = []
     for d in sorted(base.iterdir()):
         if not (d / ".git").exists():
             continue
         cfg = repo_config(d)
         markers = runtime_markers(d)
-        st = static_check(d, cfg)
+        st = static_check(d, cfg, strict_shapes=strict_shapes)
         commits = git(d, "rev-list", "--count", "--since=30.days", "HEAD") or "0"
         opt_out = agent_config.pick(cfg, "verify") == "none"
         mine = is_mine(cfg)
@@ -471,7 +723,10 @@ def scan(base: Path) -> list[dict]:
                      "opt_out": opt_out, "mine": mine, "skill": st["skill"] or "",
                      "contract": "n/a" if exempt else ("ok" if not st["problems"] else "fail"),
                      "problems": 0 if exempt else len(st["problems"]),
-                     "first_problem": "" if exempt or not st["problems"] else st["problems"][0]})
+                     "first_problem": "" if exempt or not st["problems"] else st["problems"][0],
+                     "shapes": ",".join(st["shapes"]),
+                     "warnings": 0 if exempt else len(st["warnings"]),
+                     "first_warning": "" if exempt or not st["warnings"] else st["warnings"][0]})
     rows.sort(key=lambda r: (-r["commits_30d"], r["repo"]))
     return rows
 
@@ -496,10 +751,11 @@ def nudge(repo: Path) -> str:
     if not st["skill"]:
         if not markers:
             return ""
-        return (f"verify-setup: {repo_name(repo)} runs ({'; '.join(markers[:3])}) and has no verify skill. If this "
-                f"session changes app code, first {FIRST_TASK.format(mode='')} If it changes no code, name the "
-                "gap in your report. Without a verify skill no critic can check the live app and nothing can "
-                "self-merge.")
+        shape_note = f"shapes: {', '.join(st['shapes'])}; " if st["shapes"] else ""
+        return (f"verify-setup: {repo_name(repo)} runs ({shape_note}{'; '.join(markers[:3])}) and has no verify "
+                f"skill. If this session changes app code, first {FIRST_TASK.format(mode='')} If it changes no code, "
+                "name the gap in your report. Without a verify skill no critic can check the live app and nothing "
+                "can self-merge.")
     if not st["problems"]:
         return ""
     shown = "; ".join(st["problems"][:3]) + (f"; and {len(st['problems']) - 3} more" if len(st["problems"]) > 3
@@ -519,6 +775,7 @@ def main(argv: list[str]) -> int:
     g.add_argument("--nudge", action="store_true", help="print the SessionStart message, or nothing")
     p.add_argument("--exit", type=int, dest="exit_code", help="the exit code that went with --output")
     p.add_argument("--timeout", type=int, default=RUN_TIMEOUT, help=f"seconds for --run (default {RUN_TIMEOUT})")
+    p.add_argument("--strict-shapes", action="store_true", help="treat shape-driver warnings as contract failures")
     a = p.parse_args(argv)
 
     if a.scan:
@@ -526,16 +783,18 @@ def main(argv: list[str]) -> int:
         if not base.is_dir():
             print(f"check_verify: {base} is not a folder", file=sys.stderr)
             return 2
-        rows = scan(base)
-        cols = ["repo", "runtime", "commits_30d", "opt_out", "mine", "skill", "contract", "problems", "first_problem"]
+        rows = scan(base, strict_shapes=a.strict_shapes)
+        cols = ["repo", "runtime", "commits_30d", "opt_out", "mine", "skill", "contract", "problems", "first_problem",
+                "shapes", "warnings", "first_warning"]
         print("\t".join(cols))
         for r in rows:
             print("\t".join(str(r[c]).replace("\t", " ") for c in cols))
         need = [r for r in rows if r["runtime"] == "yes" and not r["opt_out"] and r["mine"]]
         active = [r for r in need if r["commits_30d"] > 0]
         ok = [r for r in active if r["contract"] == "ok"]
+        warned = [r for r in ok if r["warnings"] > 0]
         print(f"# runtime repos {len(need)}, active in 30 days {len(active)}, of those meeting the contract "
-              f"{len(ok)}", file=sys.stderr)
+              f"{len(ok)}, with shape warnings {len(warned)}", file=sys.stderr)
         return 0
 
     top = toplevel(Path(a.repo).expanduser())
@@ -552,7 +811,7 @@ def main(argv: list[str]) -> int:
         print("check_verify: --output needs --exit N", file=sys.stderr)
         return 2
 
-    result = static_check(top)
+    result = static_check(top, strict_shapes=a.strict_shapes)
     result["runtime"] = runtime_markers(top)
     ok = not result["problems"]
     if a.run or a.output is not None:

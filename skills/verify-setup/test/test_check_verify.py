@@ -613,6 +613,132 @@ class CliTests(unittest.TestCase):
                 self.assertLessEqual(len(calls), 2, calls)
 
 
+class ShapeAndCliSpecTests(unittest.TestCase):
+    def setUp(self):
+        self.repos = []
+        self.root = Path(tempfile.mkdtemp(prefix="cv-shape-")).resolve()
+
+    def tearDown(self):
+        for r in self.repos:
+            r.cleanup()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def repo(self, **kw):
+        r = Repo(**kw)
+        self.repos.append(r)
+        return r
+
+    def write(self, rel, text="", mode=0o644):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        os.chmod(p, mode)
+
+    def test_detect_shapes_all_five(self):
+        cases = [
+            ("web", "index.html", "<h1>hi</h1>", 0o644, True),
+            ("web", "vite.config.ts", "export default {}", 0o644, True),
+            ("api", "server.py", "print(1)", 0o644, True),
+            ("api", "contracts/app/openapi.json", "{}", 0o644, False),
+            ("cli", "bin/myctl", "#!/bin/sh\necho ok\n", 0o755, True),
+            ("cli", "package.json", json.dumps({"bin": {"x": "cli.js"}}), 0o644, True),
+            ("native", "App/Package.swift", 'products: [.executable(name: "App", targets: ["App"])]', 0o644, True),
+            ("daemon", "launchd/com.demo.agent.plist", "<plist><key>ProgramArguments</key></plist>", 0o644, True),
+        ]
+        for expected, rel, text, mode, expect_runtime in cases:
+            with self.subTest(expected=expected, rel=rel):
+                shutil.rmtree(self.root)
+                self.root.mkdir()
+                self.write(rel, text, mode)
+                self.assertIn(expected, cv.detect_shapes(self.root))
+                if expect_runtime:
+                    self.assertNotEqual(cv.runtime_markers(self.root), [])
+
+    def test_info_plist_is_not_a_daemon(self):
+        self.write("Info.plist", "<plist><key>CFBundleIdentifier</key><string>x</string></plist>")
+        self.assertEqual(cv.detect_shapes(self.root), [])
+        self.assertEqual(cv.runtime_markers(self.root), [])
+
+    def test_library_react_dep_and_static_site_do_not_false_positive_web(self):
+        self.write("package.json", json.dumps({"scripts": {"test": "node --test"}, "devDependencies": {"react": "19"}}))
+        self.write("site/index.html", "<h1>docs</h1>")
+        self.assertEqual(cv.detect_shapes(self.root), [])
+
+    def test_xcodegen_ios_project_is_native(self):
+        self.write("ios/App/project.yml", "name: App\n")
+        self.assertIn("native", cv.detect_shapes(self.root))
+        self.assertIn("ios/App/project.yml", cv.runtime_markers(self.root))
+
+    def test_valid_and_broken_cli_spec(self):
+        r = self.repo(runtime=False)
+        spec_rel = cv.CLI_SPEC_PATHS[0]
+        valid = {"command": ["bin/x"], "reads": [{"cmd": ["status"]}], "allow_writes": False}
+        r.write(spec_rel, json.dumps(valid))
+        r.commit()
+        st = cv.static_check(r.root)
+        self.assertEqual(st["problems"], [])
+        self.assertIn("cli", st["shapes"])
+        self.assertTrue(has(st["warnings"], "never runs check_cli.py"))
+
+        bad_allow = {"command": ["bin/x"], "reads": [{"cmd": ["status"]}], "allow_writes": True, "env": {"A": "1"},
+                     "sandbox": None}
+        r.write(spec_rel, json.dumps(bad_allow))
+        self.assertTrue(has(cv.static_check(r.root)["problems"], '"{tmp}"'))
+
+        bad_reads = {"command": ["bin/x"], "reads": []}
+        r.write(spec_rel, json.dumps(bad_reads))
+        self.assertTrue(has(cv.static_check(r.root)["problems"], '"reads" needs at least one entry'))
+
+    def test_non_dict_playtest_json_does_not_crash_shape_warnings(self):
+        r = self.repo(runtime=False)
+        r.write("index.html", "<h1>hi</h1>")
+        r.write("scripts/playtest.json", "[]")
+        r.commit()
+        st = cv.static_check(r.root)
+        self.assertTrue(has(st["problems"], "is not a JSON object"))
+        self.assertTrue(has(st["warnings"], "web shape has no browser/ARIA driver check"))
+
+    def test_api_and_daemon_warnings_are_not_masked_by_status_word(self):
+        status_verify = GOOD_VERIFY.replace('"ok": True', '"status": "pass"')
+        r = self.repo(runtime=False, verify=status_verify)
+        r.write("server.py", "print(1)")
+        r.write("launchd/com.demo.plist", "<plist><key>ProgramArguments</key></plist>")
+        r.commit()
+        st = cv.static_check(r.root)
+        self.assertTrue(has(st["warnings"], "api shape has no local HTTP/route check"))
+        self.assertTrue(has(st["warnings"], "daemon shape has no local health/state control check"))
+
+    def test_option_a_warns_while_option_b_fails_strict_shapes(self):
+        r = self.repo(runtime=False)
+        r.write("index.html", "<h1>hi</h1>")
+        r.commit()
+        st_a = cv.static_check(r.root, strict_shapes=False)
+        self.assertEqual(st_a["problems"], [])
+        self.assertTrue(has(st_a["warnings"], "web shape has no browser/ARIA driver check"))
+        st_b = cv.static_check(r.root, strict_shapes=True)
+        self.assertTrue(has(st_b["problems"], "web shape has no browser/ARIA driver check"))
+
+        r.write("scripts/verify", GOOD_VERIFY + "\n# headless chrome check\n", mode=0o755)
+        r.commit()
+        self.assertEqual(cv.static_check(r.root, strict_shapes=True)["problems"], [])
+
+    def test_native_core_check_clears_warning(self):
+        r = self.repo(runtime=False)
+        r.write("App/Package.swift", 'platforms: [.macOS(.v14)], products: [.executable(name: "A", targets: ["A"])]')
+        r.commit()
+        self.assertTrue(has(cv.static_check(r.root)["warnings"], "native shape has no fast headless core"))
+        r.write("scripts/verify", GOOD_VERIFY + "\n# swift test core package\n", mode=0o755)
+        r.commit()
+        self.assertEqual(cv.static_check(r.root)["warnings"], [])
+
+    def test_nudge_names_detected_shapes(self):
+        r = self.repo(skill=None, verify=None, runtime=False)
+        r.write("launchd/com.demo.plist", "<plist><key>ProgramArguments</key></plist>")
+        r.write("bin/democtl", "#!/bin/sh\necho ok\n", mode=0o755)
+        msg = cv.nudge(r.root)
+        self.assertIn("shapes: cli, daemon;", msg)
+
+
 def tearDownModule():
     if _TEMPLATE is not None:
         shutil.rmtree(_TEMPLATE, ignore_errors=True)

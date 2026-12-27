@@ -83,7 +83,8 @@ It checks:
 - <every page or route, found from the files, not a list: status, no console
   errors, no horizontal overflow at phone width>
 - <wrong and right credentials; the signed-out redirect for every gated page>
-- <every CLI on saved inputs, with the values the inputs fix>
+- <every CLI on saved inputs, with the values the inputs fix, and its CLI spec via `check_cli.py` when present>
+- <for native apps: fast headless `Core` package tests before thin UI shell/screenshot checks>
 - <no errors in the server log>
 - <the git tree is as the run found it>
 

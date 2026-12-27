@@ -22,17 +22,17 @@ python3 scripts/check_verify.py [REPO] --run
 
 Run from `~/.claude/skills/verify-setup` or `~/.copilot/skills/verify-setup`.
 
-Verifies static structure (`template.md` headings, `What a PASS means`, `does not check`, committed executable script, `coverage`) and JSONL (`{"event":"check",...}` + final `{"event":"summary","pass","checks","failed","skipped","artifacts","summary"}`, exit 0/1/2, >0 surfaces, external artifacts).
+Verifies static structure (`template.md` headings, `What a PASS means`, `does not check`, committed executable script, `coverage`, valid `scripts/playtest.json` and CLI spec JSON when present), auto-detected shapes (`web`, `api`, `cli`, `native`, `daemon`) with driver warnings (hard with `--strict-shapes`), and JSONL (`{"event":"check",...}` + final `{"event":"summary","pass","checks","failed","skipped","artifacts","summary"}`, exit 0/1/2, >0 surfaces, external artifacts).
 
 ## Build steps
 
 1. **Inventory:** start scripts, pages, routes, CLI commands, services, jobs, secret env names, prod touchpoints.
-2. **Checks by shape:**
-   - **Web:** free port on `127.0.0.1`, headless Chrome desktop + phone; fail on console/request errors, blank page, overflow; save screenshots.
+2. **Checks by shape (auto-detected by `check_verify.py`):**
+   - **Web:** free port on `127.0.0.1`, headless Chrome / ARIA driver (`scripts/playtest.json` browser or Playwright/CDP); fail on console/request errors, blank page, overflow; save desktop + phone screenshots.
    - **API:** free port + throwaway dir; hit every route from route table, assert status and shape.
-   - **CLI / services:** saved inputs, assert outputs and error exit codes.
-   - **Jobs:** run once on throwaway dir and verify output.
-   - **Native:** `xcodebuild build`, launch, screenshot, inspect log.
+   - **CLI / services:** add a CLI spec JSON (`cli-spec.json`, checked for `--help`, `--json`, `--dry-run`) plus saved-input fixtures and error exit codes.
+   - **Daemon / jobs:** run once on throwaway dir and verify local health/state control surface (`<app>ctl --json` or loopback/Unix socket).
+   - **Native:** fast headless `Core` package tests (`swift test` or pure state-kernel tests in <5s) first; keep `xcodebuild`, simulator, or OS-bridge checks strictly for thin UI shell wiring and screenshots.
 3. **Write `scripts/verify`** in repo language, zero new deps; required `smoke` (optional `list`, per-surface).
 4. **Safety:** throwaway dir, free port, strip credential env vars, refuse non-local `--url`, trap SIGINT/SIGTERM/SIGHUP, optional `tree` check.
 5. **Coverage:** discover surfaces from source (strip comments); fail on 0, unchecked, or stale checks.
