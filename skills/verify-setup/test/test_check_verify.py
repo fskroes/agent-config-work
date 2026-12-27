@@ -868,6 +868,275 @@ class ShapeAndCliSpecTests(unittest.TestCase):
         self.assertIn("shapes: cli, daemon;", msg)
 
 
+def sample_gauntlet_report(**overrides):
+    base = {
+        "schemaVersion": 1,
+        "mode": "gauntlet",
+        "passed": True,
+        "futuresRun": 10000,
+        "totalTransitions": 240000,
+        "durationMs": 420.5,
+        "lawsChecked": ["conservation", "idempotence", "monotonicClock"],
+        "regressionProofs": [
+            {
+                "fault": "drop_event",
+                "caught": True,
+                "caughtAtFuture": 4,
+                "caughtLaw": "conservation",
+                "originalEventCount": 25,
+                "shrunkEventCount": 3,
+                "minimalTrace": {
+                    "schemaVersion": 1,
+                    "seed": "1337",
+                    "config": {},
+                    "initialState": {},
+                    "events": [{"kind": "step"}],
+                },
+            }
+        ],
+        "ringBufferEvents": 500,
+        "ringBufferReplayPassed": True,
+        "ringBufferReplayMs": 4.2,
+        "ringBufferDigestHex": "0123456789abcdef",
+        "failure": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def sample_layout_report(**overrides):
+    base = {
+        "schemaVersion": 1,
+        "mode": "check",
+        "passed": True,
+        "viewport": {"width": 1280, "height": 800, "scale": 2, "fontScale": 1},
+        "nodesChecked": 14,
+        "lawsChecked": ["noSiblingOverlap", "noTextClipping", "minHitTargetSize"],
+        "violations": [],
+        "durationMs": 1.8,
+    }
+    base.update(overrides)
+    return base
+
+
+class SimFirstContractTests(unittest.TestCase):
+    def setUp(self):
+        self.repos = []
+        self.art = Path(tempfile.mkdtemp(prefix="cv-sim-art-")).resolve()
+
+    def tearDown(self):
+        for r in self.repos:
+            r.cleanup()
+        shutil.rmtree(self.art, ignore_errors=True)
+
+    def repo(self, **kw):
+        r = Repo(**kw)
+        self.repos.append(r)
+        return r
+
+    def test_validate_gauntlet_report_valid_and_m1_compat(self):
+        self.assertEqual(cv.validate_gauntlet_report(sample_gauntlet_report()), [])
+        m1 = sample_gauntlet_report()
+        m1.pop("schemaVersion")
+        m1.pop("mode")
+        self.assertEqual(cv.validate_gauntlet_report(m1), [])
+
+    def test_validate_gauntlet_report_missing_required_fields(self):
+        for key in ("passed", "futuresRun", "totalTransitions", "durationMs",
+                    "lawsChecked", "regressionProofs", "ringBufferReplayPassed",
+                    "ringBufferEvents", "ringBufferReplayMs", "ringBufferDigestHex"):
+            with self.subTest(missing=key):
+                bad = sample_gauntlet_report()
+                bad.pop(key)
+                problems = cv.validate_gauntlet_report(bad)
+                self.assertTrue(any(key in p for p in problems), problems)
+
+        no_mode = sample_gauntlet_report()
+        no_mode.pop("mode")
+        self.assertTrue(has(cv.validate_gauntlet_report(no_mode), "mode must be 'gauntlet'"))
+
+        no_trace = sample_gauntlet_report(
+            passed=False,
+            failure={
+                "futureIndex": 0,
+                "futureSeed": "1",
+                "originalEventCount": 5,
+                "shrunkEventCount": 2,
+                "violation": {"law": "x", "stepIndex": 1, "detail": "bad"},
+            },
+        )
+        self.assertTrue(has(cv.validate_gauntlet_report(no_trace, require_pass=False), "minimalTrace is required"))
+
+    def test_validate_gauntlet_report_catches_fault_shrink_and_replay_failures(self):
+        uncaught = sample_gauntlet_report(regressionProofs=[
+            {"fault": "missed_bug", "caught": False, "originalEventCount": 20, "shrunkEventCount": 0}
+        ])
+        self.assertTrue(has(cv.validate_gauntlet_report(uncaught), "was not caught"))
+
+        unshrunk = sample_gauntlet_report(regressionProofs=[
+            {"fault": "huge_trace", "caught": True, "originalEventCount": 40, "shrunkEventCount": 9}
+        ])
+        self.assertTrue(has(cv.validate_gauntlet_report(unshrunk), "shrunkEventCount=9 exceeds 8"))
+
+        bad_replay = sample_gauntlet_report(ringBufferReplayPassed=False)
+        self.assertTrue(has(cv.validate_gauntlet_report(bad_replay), "ringBufferReplayPassed is false"))
+
+        vacuous = sample_gauntlet_report(futuresRun=0, totalTransitions=0, lawsChecked=[], regressionProofs=[])
+        probs = cv.validate_gauntlet_report(vacuous)
+        self.assertTrue(has(probs, "futuresRun must be > 0"))
+        self.assertTrue(has(probs, "lawsChecked"))
+        self.assertTrue(has(probs, "regressionProofs"))
+
+    def test_validate_gauntlet_report_failure_object_and_require_pass_false(self):
+        failing = sample_gauntlet_report(
+            passed=False,
+            failure={
+                "futureIndex": 12,
+                "futureSeed": "99999",
+                "originalEventCount": 30,
+                "shrunkEventCount": 4,
+                "violation": {"law": "conservation", "stepIndex": 2, "detail": "negative balance"},
+                "minimalTrace": {
+                    "schemaVersion": 1,
+                    "seed": "99999",
+                    "config": {},
+                    "initialState": {},
+                    "events": [{"kind": "debit"}],
+                },
+            },
+        )
+        self.assertTrue(has(cv.validate_gauntlet_report(failing, require_pass=True), "conservation"))
+        self.assertEqual(cv.validate_gauntlet_report(failing, require_pass=False), [])
+
+        inconsistent = sample_gauntlet_report(passed=True, failure=failing["failure"])
+        self.assertTrue(has(cv.validate_gauntlet_report(inconsistent, require_pass=False), "passed is true with non-null failure"))
+
+    def test_validate_layout_report_valid_and_invalid(self):
+        self.assertEqual(cv.validate_layout_report(sample_layout_report()), [])
+
+        for key in ("schemaVersion", "mode", "passed", "viewport", "nodesChecked", "lawsChecked", "violations", "durationMs"):
+            with self.subTest(missing=key):
+                bad = sample_layout_report()
+                bad.pop(key)
+                self.assertTrue(any(key in p for p in cv.validate_layout_report(bad)))
+
+        empty_self = sample_layout_report(mode="self-test")
+        self.assertTrue(has(cv.validate_layout_report(empty_self), "plantedFaults is required"))
+        empty_self["plantedFaults"] = []
+        self.assertTrue(has(cv.validate_layout_report(empty_self), "plantedFaults must be non-empty"))
+
+        bad_vp = sample_layout_report(viewport={"width": 0, "height": 800, "scale": 2, "fontScale": 1})
+        self.assertTrue(has(cv.validate_layout_report(bad_vp), "viewport.width"))
+
+        viol = {
+            "law": "noSiblingOverlap",
+            "nodeIds": ["a", "b"],
+            "detail": "overlap",
+            "rect": {"x": 0, "y": 0, "width": 10, "height": 10},
+        }
+        failed_rep = sample_layout_report(passed=False, violations=[viol])
+        self.assertTrue(has(cv.validate_layout_report(failed_rep, require_pass=True), "noSiblingOverlap"))
+        self.assertEqual(cv.validate_layout_report(failed_rep, require_pass=False), [])
+
+        lying = sample_layout_report(passed=True, violations=[viol])
+        self.assertTrue(has(cv.validate_layout_report(lying, require_pass=False), "passed is true with 1 violation"))
+
+        bad_self = sample_layout_report(
+            mode="self-test",
+            plantedFaults=[{
+                "fault": "clipped",
+                "expectedLaw": "noTextClipping",
+                "caught": False,
+                "caughtLaws": [],
+                "violationCount": 0,
+                "violations": [],
+            }],
+        )
+        self.assertTrue(has(cv.validate_layout_report(bad_self), "was not caught"))
+
+    def test_detect_sim_first_markers_and_gauntlet_spec_validation(self):
+        r = self.repo(runtime=False)
+        r.write("Package.swift", 'dependencies: [.package(path: "../TimeMachineKit")], targets: [.target(name: "LayoutLawsKit")]')
+        r.write("scripts/gauntlet.json", json.dumps({"command": ["bin/bench", "--gauntlet"], "futures": 50000}))
+        r.commit()
+        sh(r.root, "git", "config", "agent.gauntletCmd", "bin/bench --gauntlet")
+        st = cv.static_check(r.root)
+        self.assertEqual(st["problems"], [])
+        self.assertIn("git config agent.gauntletCmd", st["sim_first"])
+        self.assertIn("scripts/gauntlet.json", st["sim_first"])
+        self.assertTrue(any("TimeMachineKit" in m for m in st["sim_first"]))
+        self.assertTrue(any("LayoutLawsKit" in m for m in st["sim_first"]))
+        self.assertTrue(has(st["warnings"], "never runs a gauntlet check"))
+        self.assertTrue(has(st["warnings"], "never runs a layout-laws check"))
+
+        r.write("scripts/verify", GOOD_VERIFY + "\n# gauntlet and layout_laws\n", mode=0o755)
+        r.commit()
+        st_ok = cv.static_check(r.root, strict_shapes=True)
+        self.assertEqual(st_ok["problems"], [])
+        self.assertEqual(st_ok["warnings"], [])
+
+        r.write("scripts/gauntlet.json", json.dumps({"command": [], "futures": 0, "enabled": "yes"}))
+        st_bad = cv.static_check(r.root)
+        self.assertTrue(has(st_bad["problems"], '"command"'))
+        self.assertTrue(has(st_bad["problems"], '"futures"'))
+        self.assertTrue(has(st_bad["problems"], '"enabled"'))
+
+    def test_output_check_validates_inline_and_artifact_sim_first_reports(self):
+        r = self.repo()
+        good_out = "\n".join(json.dumps(x) for x in (
+            {"event": "check", "name": "coverage", "ok": True},
+            {"event": "check", "name": "gauntlet", "ok": True, "report": sample_gauntlet_report()},
+            {"event": "check", "name": "layout-laws", "ok": True, "report": sample_layout_report()},
+            {"event": "summary", "pass": True, "checks": 3, "failed": [], "skipped": [],
+             "artifacts": str(self.art), "summary": "verify smoke PASS"},
+        ))
+        self.assertEqual(cv.output_check(good_out, 0, r.root)["problems"], [])
+
+        bad_gauntlet = sample_gauntlet_report(ringBufferReplayPassed=False)
+        bad_out = "\n".join(json.dumps(x) for x in (
+            {"event": "check", "name": "coverage", "ok": True},
+            {"event": "check", "name": "gauntlet", "ok": True, "report": bad_gauntlet},
+            {"event": "summary", "pass": True, "checks": 2, "failed": [], "skipped": [],
+             "artifacts": str(self.art), "summary": "verify smoke PASS"},
+        ))
+        self.assertTrue(has(cv.output_check(bad_out, 0, r.root)["problems"], "ringBufferReplayPassed is false"))
+
+        (self.art / "layout-report.json").write_text(json.dumps(sample_layout_report(nodesChecked=0)))
+        art_out = "\n".join(json.dumps(x) for x in (
+            {"event": "check", "name": "coverage", "ok": True},
+            {"event": "check", "name": "page./", "ok": True},
+            {"event": "summary", "pass": True, "checks": 2, "failed": [], "skipped": [],
+             "artifacts": str(self.art), "summary": "verify smoke PASS"},
+        ))
+        self.assertTrue(has(cv.output_check(art_out, 0, r.root)["problems"], "nodesChecked must be > 0"))
+
+        (self.art / "layout-report.json").unlink()
+        missing_path_out = "\n".join(json.dumps(x) for x in (
+            {"event": "check", "name": "coverage", "ok": True},
+            {"event": "check", "name": "gauntlet", "ok": True, "reportPath": "missing.json"},
+            {"event": "summary", "pass": True, "checks": 2, "failed": [], "skipped": [],
+             "artifacts": str(self.art), "summary": "verify smoke PASS"},
+        ))
+        self.assertTrue(has(cv.output_check(missing_path_out, 0, r.root)["problems"], "does not exist"))
+
+        plain_log_out = "\n".join(json.dumps(x) for x in (
+            {"event": "check", "name": "coverage", "ok": True},
+            {"event": "check", "name": "gauntlet", "ok": True, "artifact": "gauntlet.out"},
+            {"event": "summary", "pass": True, "checks": 2, "failed": [], "skipped": [],
+             "artifacts": str(self.art), "summary": "verify smoke PASS"},
+        ))
+        self.assertEqual(cv.output_check(plain_log_out, 0, r.root)["problems"], [])
+
+        detail_layout_out = "\n".join(json.dumps(x) for x in (
+            {"event": "check", "name": "coverage", "ok": True},
+            {"event": "check", "name": "page./", "ok": True,
+             "detail": {"layoutReport": sample_layout_report(nodesChecked=0)}},
+            {"event": "summary", "pass": True, "checks": 2, "failed": [], "skipped": [],
+             "artifacts": str(self.art), "summary": "verify smoke PASS"},
+        ))
+        self.assertTrue(has(cv.output_check(detail_layout_out, 0, r.root)["problems"], "nodesChecked must be > 0"))
+
+
 def tearDownModule():
     if _TEMPLATE is not None:
         shutil.rmtree(_TEMPLATE, ignore_errors=True)

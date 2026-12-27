@@ -19,6 +19,7 @@ fails, 2 means bad usage or not a git repo.
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -51,6 +52,17 @@ WEB_CONFIGS = ("next.config.js", "next.config.mjs", "next.config.ts", "vite.conf
                "vite.config.mjs", "astro.config.mjs", "astro.config.ts", "svelte.config.js", "nuxt.config.ts")
 LAUNCHD_DIRS = ("launchd", "scripts")
 CODE_EXTS = frozenset((".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rb", ".rs", ".swift"))
+GAUNTLET_SPEC_PATHS = ("scripts/gauntlet.json", "gauntlet.json")
+GAUNTLET_MAX_SHRUNK = 8
+UINT64_MAX = (1 << 64) - 1
+UINT64_RE = re.compile(r"^(0|[1-9][0-9]{0,19})$")
+HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+GAUNTLET_CHECK_RE = re.compile(r"(?<![a-z0-9])(?:gauntlet|multiverse|time[_-]?machine)(?![a-z0-9])")
+LAYOUT_CHECK_RE = re.compile(r"(?<![a-z0-9])(?:layout[_.-]?laws?|layout[_.-]?report)(?![a-z0-9])")
+GAUNTLET_ARTIFACT_NAMES = ("gauntlet-report.json", "gauntlet-report-v1.json", "gauntlet.json")
+LAYOUT_ARTIFACT_NAMES = ("layout-report.json", "layout-report-v1.json", "layout-laws-report.json")
+SIM_FIRST_SWIFT_MARKERS = ("TimeMachineKit", "LayoutLawsKit")
+SIM_FIRST_JS_MARKERS = ("@flip-the-stack/time-machine", "@flip-the-stack/layout-laws")
 
 
 def git(repo: Path, *args: str) -> str:
@@ -175,6 +187,379 @@ def find_cli_spec(repo: Path) -> Path | None:
 
 def _is_str_list(val: object) -> bool:
     return isinstance(val, list) and all(isinstance(x, str) for x in val)
+
+
+def _is_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_num(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _is_nonempty_str(val: object) -> bool:
+    return isinstance(val, str) and bool(val.strip())
+
+
+def _is_uint64_str(val: object) -> bool:
+    return isinstance(val, str) and bool(UINT64_RE.fullmatch(val)) and int(val) <= UINT64_MAX
+
+
+def _is_uint64_any(val: object) -> bool:
+    return _is_uint64_str(val) or (_is_int(val) and 0 <= val <= UINT64_MAX)
+
+
+def _validate_rect(obj: object, label: str) -> list[str]:
+    if not isinstance(obj, dict):
+        return [f"{label} must be an object"]
+    out: list[str] = []
+    for k in ("x", "y", "width", "height"):
+        if not _is_num(obj.get(k)):
+            out.append(f"{label}.{k} must be a finite number")
+        elif k in ("width", "height") and obj[k] < 0:
+            out.append(f"{label}.{k} must be >= 0")
+    return out
+
+
+def _validate_viewport(obj: object, label: str) -> list[str]:
+    if not isinstance(obj, dict):
+        return [f"{label} must be an object"]
+    out: list[str] = []
+    for k in ("width", "height", "scale", "fontScale"):
+        if not _is_num(obj.get(k)) or obj[k] <= 0:
+            out.append(f"{label}.{k} must be a finite number > 0")
+    return out
+
+
+def _validate_layout_violation(obj: object, label: str) -> list[str]:
+    if not isinstance(obj, dict):
+        return [f"{label} must be an object"]
+    out: list[str] = []
+    if not _is_nonempty_str(obj.get("law")):
+        out.append(f"{label}.law must be a non-empty string")
+    node_ids = obj.get("nodeIds")
+    if not isinstance(node_ids, list) or not node_ids or not all(_is_nonempty_str(n) for n in node_ids):
+        out.append(f"{label}.nodeIds must be a non-empty list of non-empty strings")
+    if not isinstance(obj.get("detail"), str):
+        out.append(f"{label}.detail must be a string")
+    out.extend(_validate_rect(obj.get("rect"), f"{label}.rect"))
+    return out
+
+
+def validate_trace_v1(obj: object, label: str = "trace-v1") -> list[str]:
+    if not isinstance(obj, dict):
+        return [f"{label} must be a JSON object"]
+    out: list[str] = []
+    if not _is_int(obj.get("schemaVersion")) or obj.get("schemaVersion") != 1:
+        out.append(f"{label}.schemaVersion must be 1")
+    if not _is_uint64_str(obj.get("seed")):
+        out.append(f"{label}.seed must be an unsigned 64-bit decimal string")
+    if not isinstance(obj.get("config"), dict):
+        out.append(f"{label}.config must be an object")
+    if not isinstance(obj.get("initialState"), dict):
+        out.append(f"{label}.initialState must be an object")
+    if not isinstance(obj.get("events"), list):
+        out.append(f"{label}.events must be a list")
+    return out
+
+
+def validate_gauntlet_report(report: object, *, require_pass: bool = True, max_shrunk: int = GAUNTLET_MAX_SHRUNK,
+                             label: str = "gauntlet-report-v1") -> list[str]:
+    if not isinstance(report, dict):
+        return [f"{label} must be a JSON object"]
+    out: list[str] = []
+    if "schemaVersion" in report:
+        if not _is_int(report["schemaVersion"]) or report["schemaVersion"] != 1:
+            out.append(f"{label}.schemaVersion must be 1")
+        if report.get("mode") != "gauntlet":
+            out.append(f"{label}.mode must be 'gauntlet'")
+    elif "mode" in report and report["mode"] != "gauntlet":
+        out.append(f"{label}.mode must be 'gauntlet'")
+
+    passed = report.get("passed")
+    if not isinstance(passed, bool):
+        out.append(f"{label}.passed must be a boolean")
+    futures = report.get("futuresRun")
+    if not _is_int(futures) or futures < 0:
+        out.append(f"{label}.futuresRun must be a non-negative integer")
+    elif require_pass and futures <= 0:
+        out.append(f"{label}.futuresRun must be > 0")
+    transitions = report.get("totalTransitions")
+    if not _is_int(transitions) or transitions < 0:
+        out.append(f"{label}.totalTransitions must be a non-negative integer")
+    elif require_pass and transitions <= 0:
+        out.append(f"{label}.totalTransitions must be > 0")
+    duration = report.get("durationMs")
+    if not _is_num(duration) or duration < 0:
+        out.append(f"{label}.durationMs must be a finite number >= 0")
+    laws = report.get("lawsChecked")
+    if not isinstance(laws, list) or not laws or not all(_is_nonempty_str(l) for l in laws):
+        out.append(f"{label}.lawsChecked must be a non-empty list of non-empty strings")
+
+    proofs = report.get("regressionProofs")
+    if not isinstance(proofs, list):
+        out.append(f"{label}.regressionProofs must be a list")
+    else:
+        if require_pass and not proofs:
+            out.append(f"{label}.regressionProofs must contain at least one planted fault proof")
+        for i, proof in enumerate(proofs):
+            pl = f"{label}.regressionProofs[{i}]"
+            if not isinstance(proof, dict):
+                out.append(f"{pl} must be an object")
+                continue
+            fault = proof.get("fault")
+            if not _is_nonempty_str(fault):
+                out.append(f"{pl}.fault must be a non-empty string")
+                fault_name = f"#{i}"
+            else:
+                fault_name = fault
+            caught = proof.get("caught")
+            if not isinstance(caught, bool):
+                out.append(f"{pl}.caught must be a boolean")
+            elif not caught and (require_pass or passed is True):
+                out.append(f"{label}: planted fault {fault_name!r} was not caught")
+            orig = proof.get("originalEventCount")
+            if not _is_int(orig) or orig < 0:
+                out.append(f"{pl}.originalEventCount must be a non-negative integer")
+            shrunk = proof.get("shrunkEventCount")
+            if not _is_int(shrunk) or shrunk < 0:
+                out.append(f"{pl}.shrunkEventCount must be a non-negative integer")
+            elif shrunk > max_shrunk and (require_pass or passed is True):
+                out.append(f"{label}: planted fault {fault_name!r} shrunkEventCount={shrunk} exceeds {max_shrunk}")
+            trace = proof.get("minimalTrace")
+            if trace is not None:
+                if isinstance(trace, dict) and "schemaVersion" in trace:
+                    out.extend(validate_trace_v1(trace, f"{pl}.minimalTrace"))
+                elif not isinstance(trace, dict) or not isinstance(trace.get("events"), list):
+                    out.append(f"{pl}.minimalTrace must be a trace object with events")
+
+    ring_ok = report.get("ringBufferReplayPassed")
+    if not isinstance(ring_ok, bool):
+        out.append(f"{label}.ringBufferReplayPassed must be a boolean")
+    elif not ring_ok and (require_pass or passed is True):
+        out.append(f"{label}: ringBufferReplayPassed is false")
+
+    rb_events = report.get("ringBufferEvents")
+    if not _is_int(rb_events) or rb_events < 0:
+        out.append(f"{label}.ringBufferEvents must be a non-negative integer")
+    rb_ms = report.get("ringBufferReplayMs")
+    if not _is_num(rb_ms) or rb_ms < 0:
+        out.append(f"{label}.ringBufferReplayMs must be a finite number >= 0")
+    digest = report.get("ringBufferDigestHex")
+    if not isinstance(digest, str) or not HEX16_RE.fullmatch(digest):
+        out.append(f"{label}.ringBufferDigestHex must be 16 lowercase hex chars")
+
+    failure = report.get("failure")
+    if failure is not None:
+        if passed is True:
+            out.append(f"{label}: passed is true with non-null failure")
+        if not isinstance(failure, dict):
+            out.append(f"{label}.failure must be an object or null")
+        else:
+            if not _is_int(failure.get("futureIndex")) or failure["futureIndex"] < 0:
+                out.append(f"{label}.failure.futureIndex must be a non-negative integer")
+            if not _is_uint64_any(failure.get("futureSeed")):
+                out.append(f"{label}.failure.futureSeed must be an unsigned 64-bit integer or string")
+            if not _is_int(failure.get("originalEventCount")) or failure["originalEventCount"] < 0:
+                out.append(f"{label}.failure.originalEventCount must be a non-negative integer")
+            if not _is_int(failure.get("shrunkEventCount")) or failure["shrunkEventCount"] < 0:
+                out.append(f"{label}.failure.shrunkEventCount must be a non-negative integer")
+            viol = failure.get("violation")
+            if not isinstance(viol, dict) or not _is_nonempty_str(viol.get("law")) or not _is_int(viol.get("stepIndex")) \
+                    or viol["stepIndex"] < 0 or not isinstance(viol.get("detail"), str):
+                out.append(f"{label}.failure.violation must have law, stepIndex >= 0, and detail")
+            mtrace = failure.get("minimalTrace")
+            if mtrace is None:
+                out.append(f"{label}.failure.minimalTrace is required when failure is present")
+            elif isinstance(mtrace, dict) and "schemaVersion" in mtrace:
+                out.extend(validate_trace_v1(mtrace, f"{label}.failure.minimalTrace"))
+            elif not isinstance(mtrace, dict) or not isinstance(mtrace.get("events"), list):
+                out.append(f"{label}.failure.minimalTrace must be a trace object with events")
+
+    if require_pass and passed is False:
+        detail = ""
+        if isinstance(failure, dict) and isinstance(failure.get("violation"), dict):
+            v = failure["violation"]
+            detail = f" ({v.get('law', '?')} at step {v.get('stepIndex', '?')}: {v.get('detail', '')})"
+        out.append(f"{label}: gauntlet failed{detail}")
+    return out
+
+
+def validate_layout_report(report: object, *, require_pass: bool = True,
+                           label: str = "layout-report-v1") -> list[str]:
+    if not isinstance(report, dict):
+        return [f"{label} must be a JSON object"]
+    out: list[str] = []
+    if not _is_int(report.get("schemaVersion")) or report.get("schemaVersion") != 1:
+        out.append(f"{label}.schemaVersion must be 1")
+    mode = report.get("mode")
+    if mode not in ("check", "self-test"):
+        out.append(f"{label}.mode must be 'check' or 'self-test'")
+
+    passed = report.get("passed")
+    if not isinstance(passed, bool):
+        out.append(f"{label}.passed must be a boolean")
+    out.extend(_validate_viewport(report.get("viewport"), f"{label}.viewport"))
+    nodes = report.get("nodesChecked")
+    if not _is_int(nodes) or nodes < 0:
+        out.append(f"{label}.nodesChecked must be a non-negative integer")
+    elif require_pass and nodes <= 0:
+        out.append(f"{label}.nodesChecked must be > 0")
+    laws = report.get("lawsChecked")
+    if not isinstance(laws, list) or not laws or not all(_is_nonempty_str(l) for l in laws):
+        out.append(f"{label}.lawsChecked must be a non-empty list of non-empty strings")
+    violations = report.get("violations")
+    if not isinstance(violations, list):
+        out.append(f"{label}.violations must be a list")
+    else:
+        for i, v in enumerate(violations):
+            out.extend(_validate_layout_violation(v, f"{label}.violations[{i}]"))
+        if passed is True and violations:
+            out.append(f"{label}: passed is true with {len(violations)} violation(s)")
+        elif require_pass and violations:
+            v_laws = sorted({v["law"] for v in violations if isinstance(v, dict) and isinstance(v.get("law"), str)})
+            out.append(f"{label}: {len(violations)} layout violation(s) ({', '.join(v_laws) or 'unknown'})")
+    duration = report.get("durationMs")
+    if not _is_num(duration) or duration < 0:
+        out.append(f"{label}.durationMs must be a finite number >= 0")
+
+    if mode == "self-test" and "plantedFaults" not in report:
+        if require_pass or passed is True:
+            out.append(f"{label}.plantedFaults is required for self-test mode")
+    if "plantedFaults" in report:
+        pf = report["plantedFaults"]
+        if not isinstance(pf, list):
+            out.append(f"{label}.plantedFaults must be a list")
+        else:
+            if mode == "self-test" and not pf and (require_pass or passed is True):
+                out.append(f"{label}.plantedFaults must be non-empty for self-test mode")
+            for i, item in enumerate(pf):
+                pl = f"{label}.plantedFaults[{i}]"
+                if not isinstance(item, dict):
+                    out.append(f"{pl} must be an object")
+                    continue
+                if not _is_nonempty_str(item.get("fault")):
+                    out.append(f"{pl}.fault must be a non-empty string")
+                if not _is_nonempty_str(item.get("expectedLaw")):
+                    out.append(f"{pl}.expectedLaw must be a non-empty string")
+                caught = item.get("caught")
+                if not isinstance(caught, bool):
+                    out.append(f"{pl}.caught must be a boolean")
+                elif not caught and (require_pass or passed is True):
+                    out.append(f"{label}: planted layout fault {item.get('fault', i)!r} was not caught")
+                claws = item.get("caughtLaws")
+                if not isinstance(claws, list) or not all(_is_nonempty_str(c) for c in claws):
+                    out.append(f"{pl}.caughtLaws must be a list of non-empty strings")
+                vcount = item.get("violationCount")
+                if not _is_int(vcount) or vcount < 0:
+                    out.append(f"{pl}.violationCount must be a non-negative integer")
+                pviols = item.get("violations")
+                if not isinstance(pviols, list):
+                    out.append(f"{pl}.violations must be a list")
+                else:
+                    for j, pv in enumerate(pviols):
+                        out.extend(_validate_layout_violation(pv, f"{pl}.violations[{j}]"))
+
+    if require_pass and passed is False and not (isinstance(violations, list) and violations):
+        out.append(f"{label}: layout check failed")
+    return out
+
+
+def find_gauntlet_spec(repo: Path) -> Path | None:
+    for rel in GAUNTLET_SPEC_PATHS:
+        p = repo / rel
+        if p.is_file():
+            return p
+    return None
+
+
+def gauntlet_spec_problems(spec_path: Path, repo: Path) -> list[str]:
+    rel = str(spec_path.relative_to(repo))
+    try:
+        spec = json.loads(_read(spec_path))
+    except ValueError as e:
+        return [f"{rel}: invalid JSON ({e})"]
+    if not isinstance(spec, dict):
+        return [f"{rel}: spec must be a JSON object"]
+    out: list[str] = []
+    cmd = spec.get("command")
+    if isinstance(cmd, str):
+        cmd_ok = bool(cmd.strip())
+    elif isinstance(cmd, list):
+        cmd_ok = bool(cmd) and all(isinstance(c, str) and c for c in cmd)
+    else:
+        cmd_ok = False
+    if not cmd_ok:
+        out.append(f'{rel}: "command" must be a non-empty list of strings or a string')
+    for key in ("futures", "nightlyFutures", "timeout"):
+        if key in spec and (not _is_int(spec[key]) or spec[key] <= 0):
+            out.append(f'{rel}: "{key}" must be a positive integer')
+    for key in ("seedFlag", "futuresFlag", "outFlag"):
+        if key in spec and not _is_nonempty_str(spec[key]):
+            out.append(f'{rel}: "{key}" must be a non-empty string')
+    lcmd = spec.get("layoutCommand")
+    if lcmd is not None:
+        if isinstance(lcmd, str):
+            lcmd_ok = bool(lcmd.strip())
+        elif isinstance(lcmd, list):
+            lcmd_ok = bool(lcmd) and all(isinstance(c, str) and c for c in lcmd)
+        else:
+            lcmd_ok = False
+        if not lcmd_ok:
+            out.append(f'{rel}: "layoutCommand" must be a non-empty list of strings or a string')
+    if "enabled" in spec and not isinstance(spec["enabled"], bool):
+        out.append(f'{rel}: "enabled" must be a boolean')
+    return out
+
+
+def detect_sim_first(repo: Path, cfg: dict[str, str] | None = None) -> list[str]:
+    found: list[str] = []
+    g_cmd = gauntlet_cmd(repo, cfg)
+    if g_cmd:
+        found.append("git config agent.gauntletCmd")
+    g_spec = find_gauntlet_spec(repo)
+    if g_spec is not None:
+        found.append(str(g_spec.relative_to(repo)))
+
+    swift_pkgs = [repo / "Package.swift"]
+    for base in (repo, repo / "Packages"):
+        if base.is_dir():
+            swift_pkgs += [p for p in sorted(base.glob("*/Package.swift"))
+                           if not p.parent.name.startswith(".") and p.parent.name != "node_modules"]
+    seen_pkgs: set[Path] = set()
+    for p in swift_pkgs:
+        if p in seen_pkgs or not p.is_file():
+            continue
+        seen_pkgs.add(p)
+        text = _read(p)
+        for marker in SIM_FIRST_SWIFT_MARKERS:
+            if marker in text:
+                found.append(f"{p.relative_to(repo)} {marker}")
+
+    for d in _scan_roots(repo):
+        pj = d / "package.json"
+        if not pj.is_file():
+            continue
+        try:
+            data = json.loads(_read(pj))
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        names = set()
+        if isinstance(data.get("name"), str):
+            names.add(data["name"])
+        for key in ("dependencies", "devDependencies", "peerDependencies"):
+            if isinstance(data.get(key), dict):
+                names |= set(data[key].keys())
+        for marker in SIM_FIRST_JS_MARKERS:
+            if marker in names:
+                found.append(f"{pj.relative_to(repo)} {marker}")
+
+    for rel in ("schema/gauntlet-report-v1.schema.json", "schema/layout-report-v1.schema.json"):
+        if (repo / rel).is_file():
+            found.append(rel)
+    return found
 
 
 def cli_spec_problems(spec_path: Path, repo: Path) -> list[str]:
@@ -402,7 +787,7 @@ def frontmatter(text: str) -> dict[str, str]:
     return out
 
 
-CONFIG_KEYS = r"^((agent|claude)\.(verify|verifycmd|branchprefix)|remote\.origin\.url|user\.email)$"
+CONFIG_KEYS = r"^((agent|claude)\.(verify|verifycmd|gauntletcmd|branchprefix)|remote\.origin\.url|user\.email)$"
 
 
 def repo_config(repo: Path) -> dict[str, str]:
@@ -416,6 +801,12 @@ def repo_config(repo: Path) -> dict[str, str]:
 def verify_cmd(repo: Path, cfg: dict[str, str] | None = None) -> str:
     cfg = repo_config(repo) if cfg is None else cfg
     return agent_config.pick(cfg, "verifyCmd") or DEFAULT_CMD
+
+
+def gauntlet_cmd(repo: Path, cfg: dict[str, str] | None = None) -> str | None:
+    cfg = repo_config(repo) if cfg is None else cfg
+    val = agent_config.pick(cfg, "gauntletCmd")
+    return val.strip() if isinstance(val, str) and val.strip() else None
 
 
 def _verify_source(repo: Path, script: Path, helpers: list[str]) -> str:
@@ -474,14 +865,20 @@ def shape_warnings(repo: Path, shapes: list[str], script: Path, helpers: list[st
 def static_check(repo: Path, cfg: dict[str, str] | None = None, strict_shapes: bool = False) -> dict:
     problems: list[str] = []
     warnings: list[str] = []
+    cfg = repo_config(repo) if cfg is None else cfg
     skills = find_skills(repo)
     cmd = verify_cmd(repo, cfg)
+    g_cmd = gauntlet_cmd(repo, cfg)
+    g_spec = find_gauntlet_spec(repo)
+    sim_first = detect_sim_first(repo, cfg)
     shapes = detect_shapes(repo)
     cli_spec = find_cli_spec(repo)
-    result = {"repo": str(repo), "skill": None, "verify_cmd": cmd, "shapes": shapes,
-              "problems": problems, "warnings": warnings}
+    result = {"repo": str(repo), "skill": None, "verify_cmd": cmd, "gauntlet_cmd": g_cmd,
+              "shapes": shapes, "sim_first": sim_first, "problems": problems, "warnings": warnings}
     if cli_spec is not None:
         problems.extend(cli_spec_problems(cli_spec, repo))
+    if g_spec is not None:
+        problems.extend(gauntlet_spec_problems(g_spec, repo))
     if not skills:
         problems.append("no .claude/skills/verify-<app>/SKILL.md")
         return result
@@ -515,8 +912,10 @@ def static_check(repo: Path, cfg: dict[str, str] | None = None, strict_shapes: b
         problems.append(f"verify command {cmd!r} must start with a file inside the repo, such as scripts/verify")
         return result
     rel_spec = str(cli_spec.relative_to(repo)) if cli_spec is not None else None
+    rel_g_spec = str(g_spec.relative_to(repo)) if g_spec is not None else None
     folder = os.path.dirname(script)
-    known = tracked(repo, rel_skill, *([folder or script] if script else []), *([rel_spec] if rel_spec else []))
+    known = tracked(repo, rel_skill, *([folder or script] if script else []),
+                    *([rel_spec] if rel_spec else []), *([rel_g_spec] if rel_g_spec else []))
     if rel_skill not in known:
         problems.append(f"{rel_skill} is not committed")
     if not argv:
@@ -546,6 +945,30 @@ def static_check(repo: Path, cfg: dict[str, str] | None = None, strict_shapes: b
         problems.append(f"committed CLI spec {rel_spec} is never invoked by {script} (run check_cli.py)")
     warnings.extend(shape_warnings(repo, shapes, path, helpers, cli_spec,
                                    cli_spec_committed=cli_spec_committed, src=src))
+    if sim_first:
+        g_spec_data = None
+        if g_spec is not None:
+            try:
+                parsed = json.loads(_read(g_spec))
+                if isinstance(parsed, dict):
+                    g_spec_data = parsed
+            except ValueError:
+                pass
+        g_spec_disabled = isinstance(g_spec_data, dict) and g_spec_data.get("enabled") is False
+        gauntlet_markers = [
+            m for m in sim_first
+            if (m == "git config agent.gauntletCmd"
+                or (m.endswith("gauntlet.json") and not g_spec_disabled)
+                or "TimeMachineKit" in m or "@flip-the-stack/time-machine" in m or "gauntlet-report-v1" in m)
+        ]
+        wants_layout = (
+            any("LayoutLawsKit" in m or "@flip-the-stack/layout-laws" in m or "layout-report-v1" in m for m in sim_first)
+            or (isinstance(g_spec_data, dict) and not g_spec_disabled and g_spec_data.get("layoutCommand") is not None)
+        )
+        if gauntlet_markers and not re.search(r"\b(?:gauntlet|multiverse|time[_-]?machine)\b", src):
+            warnings.append(f"sim-first repo declares gauntlet ({gauntlet_markers[0]}) but {script} never runs a gauntlet check")
+        if wants_layout and not re.search(r"\b(?:layout[_-]?laws?|layout[_-]?report)\b", src):
+            warnings.append(f"sim-first repo declares layout-laws but {script} never runs a layout-laws check")
     if strict_shapes:
         problems.extend(warnings)
     return result
@@ -615,7 +1038,7 @@ SHAPE_CHECK_PATTERNS = {
         r"(?<![a-z0-9])(?:cli|cmd|command|commands|bin|ctl|help|flags|action|subcommand)(?![a-z0-9])"),
     "native": re.compile(
         r"(?<![a-z0-9])(?:core|swift|xcode|native|app|macos|ios|package|packages|unit|build|"
-        r"launch|socket|sim|simulator|service)(?![a-z0-9])"),
+        r"launch|socket|sim|simulator|service|gauntlet)(?![a-z0-9])"),
     "daemon": re.compile(
         r"(?<![a-z0-9])(?:daemon|worker|job|jobs|cron|health|ping|socket|ctl|launchd|plist|"
         r"service|scheduler|watcher|loop|agent|process|processes|stopped|backup|sync|poll)(?![a-z0-9])"),
@@ -638,6 +1061,136 @@ def shape_output_warnings(shapes: list[str], checks: list[dict]) -> list[str]:
         if pat and not any(pat.search(label) for label in labels):
             out.append(f"{shape} shape has no emitted {shape} check in verify output (ran: {shown or 'none'})")
     return out
+
+
+def _looks_like_gauntlet_payload(obj: object) -> bool:
+    return isinstance(obj, dict) and (
+        obj.get("mode") == "gauntlet"
+        or any(k in obj for k in ("futuresRun", "regressionProofs", "ringBufferReplayPassed"))
+    )
+
+
+def _looks_like_layout_payload(obj: object) -> bool:
+    return isinstance(obj, dict) and (
+        "viewport" in obj and ("nodesChecked" in obj or "violations" in obj or "lawsChecked" in obj)
+    )
+
+
+def _extract_check_report(line: dict, kind: str, art: Path | None) -> tuple[object | None, str | None, str | None]:
+    explicit_key = "gauntletReport" if kind == "gauntlet" else "layoutReport"
+    if explicit_key in line and line[explicit_key] is not None:
+        return line[explicit_key], None, None
+    if "report" in line and line["report"] is not None:
+        return line["report"], None, None
+    detail = line.get("detail")
+    if isinstance(detail, dict):
+        if explicit_key in detail and detail[explicit_key] is not None:
+            return detail[explicit_key], None, None
+        if "report" in detail and detail["report"] is not None:
+            return detail["report"], None, None
+        if kind == "gauntlet" and _looks_like_gauntlet_payload(detail):
+            return detail, None, None
+        if kind == "layout" and _looks_like_layout_payload(detail):
+            return detail, None, None
+    rpath = line.get("reportPath")
+    if not rpath and isinstance(detail, dict):
+        rpath = detail.get("reportPath")
+    if not rpath:
+        cand = line.get("artifact") or (detail.get("artifact") if isinstance(detail, dict) else None)
+        if isinstance(cand, str) and cand.strip().lower().endswith(".json"):
+            rpath = cand
+    if isinstance(rpath, str) and rpath.strip():
+        p = Path(rpath)
+        if not p.is_absolute() and art is not None:
+            p = art / p
+        if not p.is_file():
+            return None, str(p), f"report file {rpath!r} does not exist"
+        try:
+            return json.loads(_read(p, 5_000_000)), str(p), None
+        except ValueError as e:
+            return None, str(p), f"report file {rpath!r} is invalid JSON ({e})"
+    return None, None, None
+
+
+def sim_first_output_problems(checks: list[dict], summary: dict, art: Path | None) -> list[str]:
+    problems: list[str] = []
+    seen_paths: set[Path] = set()
+    gauntlet_failed = False
+    layout_failed = False
+
+    for c in checks:
+        name = check_name(c)
+        lname = name.lower()
+        failed = bool(check_failed(c))
+        skipped = check_skipped(c)
+        req_pass = not failed and not skipped
+
+        detail = c.get("detail") if isinstance(c.get("detail"), dict) else None
+        kind: str | None = None
+        if "gauntletReport" in c or c.get("reportKind") == "gauntlet" or GAUNTLET_CHECK_RE.search(lname) \
+                or (detail is not None and ("gauntletReport" in detail or _looks_like_gauntlet_payload(detail)
+                                            or _looks_like_gauntlet_payload(detail.get("report")))):
+            kind = "gauntlet"
+            gauntlet_failed = gauntlet_failed or failed
+        elif "layoutReport" in c or c.get("reportKind") == "layout" or LAYOUT_CHECK_RE.search(lname) \
+                or (detail is not None and ("layoutReport" in detail or _looks_like_layout_payload(detail)
+                                            or _looks_like_layout_payload(detail.get("report")))):
+            kind = "layout"
+            layout_failed = layout_failed or failed
+        elif isinstance(c.get("report"), dict):
+            if _looks_like_gauntlet_payload(c["report"]):
+                kind = "gauntlet"
+                gauntlet_failed = gauntlet_failed or failed
+            elif _looks_like_layout_payload(c["report"]):
+                kind = "layout"
+                layout_failed = layout_failed or failed
+        if kind is None:
+            continue
+
+        payload, rpath, err = _extract_check_report(c, kind, art)
+        if rpath:
+            seen_paths.add(Path(rpath).resolve())
+        if err:
+            problems.append(f"check {name or kind}: {err}")
+            continue
+        if payload is not None:
+            if kind == "gauntlet":
+                problems.extend(validate_gauntlet_report(payload, require_pass=req_pass,
+                                                         label=f"check {name} gauntlet-report-v1"))
+            else:
+                problems.extend(validate_layout_report(payload, require_pass=req_pass,
+                                                       label=f"check {name} layout-report-v1"))
+
+    if art is not None and art.is_dir():
+        for fname in GAUNTLET_ARTIFACT_NAMES:
+            p = art / fname
+            if not p.is_file() or p.resolve() in seen_paths:
+                continue
+            seen_paths.add(p.resolve())
+            try:
+                payload = json.loads(_read(p, 5_000_000))
+            except ValueError as e:
+                problems.append(f"artifact {fname}: invalid JSON ({e})")
+                continue
+            problems.extend(validate_gauntlet_report(
+                payload, require_pass=bool(summary.get("pass")) and not gauntlet_failed,
+                label=f"artifact {fname} gauntlet-report-v1",
+            ))
+        for fname in LAYOUT_ARTIFACT_NAMES:
+            p = art / fname
+            if not p.is_file() or p.resolve() in seen_paths:
+                continue
+            seen_paths.add(p.resolve())
+            try:
+                payload = json.loads(_read(p, 5_000_000))
+            except ValueError as e:
+                problems.append(f"artifact {fname}: invalid JSON ({e})")
+                continue
+            problems.extend(validate_layout_report(
+                payload, require_pass=bool(summary.get("pass")) and not layout_failed,
+                label=f"artifact {fname} layout-report-v1",
+            ))
+    return problems
 
 
 def output_check(stdout: str, code: int, repo: Path, shapes: list[str] | None = None,
@@ -769,6 +1322,7 @@ def output_check(stdout: str, code: int, repo: Path, shapes: list[str] | None = 
             warnings.extend(shape_warns)
         if strict_shapes:
             problems.extend(warnings)
+    problems.extend(sim_first_output_problems(checks, summary, art if art.is_dir() else None))
     return result
 
 

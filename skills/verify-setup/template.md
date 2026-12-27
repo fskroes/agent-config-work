@@ -85,6 +85,7 @@ It checks:
 - <wrong and right credentials; the signed-out redirect for every gated page>
 - <every CLI on saved inputs, with the values the inputs fix, and its CLI spec via `check_cli.py` when present>
 - <for native apps: fast headless `Core` package tests before thin UI shell/screenshot checks>
+- <for Sim-First repos: `gauntlet-report-v1` (planted faults caught, shrunk `<= 8`, ring-buffer replay) and `layout-report-v1` when configured via `scripts/gauntlet.json` or `agent.gauntletCmd`>
 - <no errors in the server log>
 - <the git tree is as the run found it>
 
