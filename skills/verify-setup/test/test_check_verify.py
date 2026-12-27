@@ -670,16 +670,30 @@ class ShapeAndCliSpecTests(unittest.TestCase):
         self.assertIn("ios/App/project.yml", cv.runtime_markers(self.root))
 
     def test_valid_and_broken_cli_spec(self):
+        for spec_rel in cv.CLI_SPEC_PATHS[:2]:
+            with self.subTest(spec_rel=spec_rel):
+                r = self.repo(runtime=False)
+                valid = {"command": ["bin/x"], "reads": [{"cmd": ["status"]}], "allow_writes": False}
+                r.write(spec_rel, json.dumps(valid))
+                st_untracked = cv.static_check(r.root)
+                self.assertEqual(st_untracked["problems"], [])
+                self.assertTrue(has(st_untracked["warnings"], "never runs check_cli.py"))
+
+                r.commit()
+                st = cv.static_check(r.root)
+                self.assertIn("cli", st["shapes"])
+                self.assertTrue(has(st["problems"], "committed CLI spec"))
+                self.assertTrue(has(st["problems"], "never invoked"))
+                self.assertFalse(has(st["warnings"], "never runs check_cli.py"))
+
+                r.write("scripts/verify", GOOD_VERIFY + f"\n# check_cli.py {spec_rel}\n", mode=0o755)
+                r.commit()
+                st_ok = cv.static_check(r.root)
+                self.assertEqual(st_ok["problems"], [])
+                self.assertEqual(st_ok["warnings"], [])
+
         r = self.repo(runtime=False)
         spec_rel = cv.CLI_SPEC_PATHS[0]
-        valid = {"command": ["bin/x"], "reads": [{"cmd": ["status"]}], "allow_writes": False}
-        r.write(spec_rel, json.dumps(valid))
-        r.commit()
-        st = cv.static_check(r.root)
-        self.assertEqual(st["problems"], [])
-        self.assertIn("cli", st["shapes"])
-        self.assertTrue(has(st["warnings"], "never runs check_cli.py"))
-
         bad_allow = {"command": ["bin/x"], "reads": [{"cmd": ["status"]}], "allow_writes": True, "env": {"A": "1"},
                      "sandbox": None}
         r.write(spec_rel, json.dumps(bad_allow))
@@ -688,6 +702,121 @@ class ShapeAndCliSpecTests(unittest.TestCase):
         bad_reads = {"command": ["bin/x"], "reads": []}
         r.write(spec_rel, json.dumps(bad_reads))
         self.assertTrue(has(cv.static_check(r.root)["problems"], '"reads" needs at least one entry'))
+
+    def test_mcp_binaries_are_skipped_in_cli_shape_detection(self):
+        mcp_only_cases = [
+            ("package.json", json.dumps({"bin": {"wallie-mcp": "bin.js"}}), 0o644),
+            ("package.json", json.dumps({"bin": {"tool": "dist/mcp-bin.js"}}), 0o644),
+            ("package.json", json.dumps({"bin": "dist/mcp-bin.mjs"}), 0o644),
+            ("bin/foo-mcp", "#!/bin/sh\necho ok\n", 0o755),
+            ("bin/mcp-bin.js", "#!/usr/bin/env node\n", 0o755),
+            ("pyproject.toml", "[project.scripts]\nfoo-mcp = 'foo.mcp:main'\n", 0o644),
+            ("Cargo.toml", "[[bin]]\nname = 'foo-mcp'\n", 0o644),
+        ]
+        for rel, text, mode in mcp_only_cases:
+            with self.subTest(rel=rel, text=text[:30]):
+                shutil.rmtree(self.root)
+                self.root.mkdir()
+                self.write(rel, text, mode)
+                self.assertNotIn("cli", cv.detect_shapes(self.root))
+
+        shutil.rmtree(self.root)
+        self.root.mkdir()
+        self.write("Cargo.toml", "[[bin]]\nname = 'foo-mcp'\npath = 'src/main.rs'\n")
+        self.write("src/main.rs", "fn main() {}\n")
+        self.assertNotIn("cli", cv.detect_shapes(self.root))
+
+        shutil.rmtree(self.root)
+        self.root.mkdir()
+        self.write("go.mod", "module demo\n")
+        self.write("cmd/demo-mcp/main.go", "package main\n")
+        self.assertNotIn("cli", cv.detect_shapes(self.root))
+
+        mixed_cases = [
+            ("package.json", json.dumps({"bin": {"foo-mcp": "dist/mcp-bin.js", "foo": "dist/cli.js"}}), 0o644),
+            ("pyproject.toml", "[project.scripts]\nfoo-mcp = 'foo:mcp'\nfoo = 'foo:main'\n", 0o644),
+            ("Cargo.toml", "[[bin]]\nname = 'foo-mcp'\n\n[[bin]]\nname = 'foo'\n", 0o644),
+        ]
+        for rel, text, mode in mixed_cases:
+            with self.subTest(mixed=rel):
+                shutil.rmtree(self.root)
+                self.root.mkdir()
+                self.write(rel, text, mode)
+                self.assertIn("cli", cv.detect_shapes(self.root))
+
+    def test_run_verifies_emitted_check_names_against_detected_shapes(self):
+        verify_tmp = Path(tempfile.mkdtemp(prefix="cv-shape-run-")).resolve()
+        self.addCleanup(shutil.rmtree, verify_tmp, True)
+
+        def run_cli(*args):
+            env = {**os.environ, "CV_VERIFY_TMP": str(verify_tmp)}
+            return subprocess.run([sys.executable, str(CHECKER), *args], capture_output=True, text=True, env=env)
+
+        unit_only_verify = GOOD_VERIFY.replace('"page./"', '"unit"') + "\n# headless chrome check\n"
+        r = self.repo(runtime=False, verify=unit_only_verify)
+        r.write("index.html", "<h1>hi</h1>")
+        r.commit()
+        res = run_cli(str(r.root), "--run")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        data = json.loads(res.stdout)
+        self.assertTrue(has(data["run"]["warnings"], "web shape has no emitted web check"))
+        res_strict = run_cli(str(r.root), "--run", "--strict-shapes")
+        self.assertEqual(res_strict.returncode, 1, res_strict.stdout)
+        self.assertTrue(has(json.loads(res_strict.stdout)["run"]["problems"], "web shape has no emitted web check"))
+
+        skipped_web = (
+            f"#!{sys.executable}\n"
+            'import json, os, sys, tempfile\n'
+            'out = tempfile.mkdtemp(prefix="verify-test-", dir=os.environ.get("CV_VERIFY_TMP") or None)\n'
+            'checks = [{"event": "check", "name": "coverage", "ok": True},'
+            ' {"event": "check", "name": "unit", "ok": True},'
+            ' {"event": "check", "name": "page./", "status": "skip"}]\n'
+            'for c in checks: print(json.dumps(c))\n'
+            'print(json.dumps({"event": "summary", "command": "smoke", "pass": True, "checks": 3,'
+            ' "failed": [], "skipped": ["page./"], "seconds": 0.1, "artifacts": out, "summary": "verify smoke PASS"}))\n'
+        )
+        r.write("scripts/verify", skipped_web + "\n# headless chrome\n", mode=0o755)
+        r.commit()
+        res_skip = run_cli(str(r.root), "--run", "--strict-shapes")
+        self.assertEqual(res_skip.returncode, 1, res_skip.stdout)
+        self.assertTrue(has(json.loads(res_skip.stdout)["run"]["problems"], "web shape has no emitted web check"))
+
+        r.write("scripts/verify", GOOD_VERIFY + "\n# headless chrome\n", mode=0o755)
+        r.commit()
+        res_ok = run_cli(str(r.root), "--run", "--strict-shapes")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout)
+        self.assertEqual(json.loads(res_ok.stdout)["run"]["warnings"], [])
+
+    def test_run_hard_fails_when_committed_cli_spec_emits_no_cli_check(self):
+        verify_tmp = Path(tempfile.mkdtemp(prefix="cv-cli-run-")).resolve()
+        self.addCleanup(shutil.rmtree, verify_tmp, True)
+
+        def run_cli(*args):
+            env = {**os.environ, "CV_VERIFY_TMP": str(verify_tmp)}
+            return subprocess.run([sys.executable, str(CHECKER), *args], capture_output=True, text=True, env=env)
+
+        spec_rel = cv.CLI_SPEC_PATHS[0]
+        r = self.repo(runtime=False, verify=GOOD_VERIFY + f"\n# check_cli.py {spec_rel}\n")
+        r.write(spec_rel, json.dumps({"command": ["bin/x"], "reads": [{"cmd": ["status"]}], "allow_writes": False}))
+        r.commit()
+        res = run_cli(str(r.root), "--run")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertTrue(has(json.loads(res.stdout)["run"]["problems"], "cli shape has no emitted cli check"))
+
+        r.write("scripts/verify", GOOD_VERIFY.replace('"page./"', '"tree"') + f"\n# check_cli.py {spec_rel}\n",
+                mode=0o755)
+        r.commit()
+        res_tree = run_cli(str(r.root), "--run")
+        self.assertEqual(res_tree.returncode, 1, res_tree.stdout)
+        self.assertTrue(has(json.loads(res_tree.stdout)["run"]["problems"], "cli shape has no emitted cli check"))
+
+        r.write("scripts/verify", GOOD_VERIFY.replace('"page./"', '"cli_contract"') + f"\n# check_cli.py {spec_rel}\n",
+                mode=0o755)
+        r.commit()
+        res_ok = run_cli(str(r.root), "--run")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout)
+        self.assertEqual(json.loads(res_ok.stdout)["run"]["problems"], [])
+        self.assertEqual(json.loads(res_ok.stdout)["run"]["warnings"], [])
 
     def test_non_dict_playtest_json_does_not_crash_shape_warnings(self):
         r = self.repo(runtime=False)

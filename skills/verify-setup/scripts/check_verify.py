@@ -99,6 +99,59 @@ def _exec_bins(repo: Path) -> list[Path]:
     return [p for p in sorted(bin_dir.iterdir()) if p.is_file() and not p.name.startswith(".") and os.access(p, os.X_OK)]
 
 
+def _is_mcp_bin(val: str) -> bool:
+    base = Path(val).name.lower()
+    stem = Path(base).stem
+    return base.endswith("-mcp") or stem.endswith("-mcp") or base.startswith("mcp-bin.") or base == "mcp-bin"
+
+
+def _has_cli_pkg_bin(bin_field: object) -> bool:
+    if isinstance(bin_field, str):
+        return bool(bin_field.strip()) and not _is_mcp_bin(bin_field)
+    if isinstance(bin_field, dict):
+        return any(
+            isinstance(k, str) and k.strip()
+            and not _is_mcp_bin(k)
+            and not (isinstance(v, str) and _is_mcp_bin(v))
+            for k, v in bin_field.items()
+        )
+    return False
+
+
+def _has_cli_pyproject_scripts(text: str) -> bool:
+    in_scripts = False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            in_scripts = bool(re.match(r"^\[(project\.scripts|tool\.poetry\.scripts)\]$", line))
+            continue
+        if in_scripts and "=" in line:
+            name = line.split("=", 1)[0].strip().strip("\"'")
+            if name and not _is_mcp_bin(name):
+                return True
+    return False
+
+
+def _has_cli_cargo_bin(repo: Path, cargo: str) -> bool:
+    if not cargo:
+        return False
+    if "[[bin]]" in cargo:
+        bin_names = []
+        for block in cargo.split("[[bin]]")[1:]:
+            head = block.split("\n[", 1)[0]
+            m = re.search(r"(?m)^\s*name\s*=\s*['\"]([^'\"]+)['\"]", head)
+            if m:
+                bin_names.append(m.group(1))
+        if bin_names:
+            return any(not _is_mcp_bin(n) for n in bin_names)
+    if (repo / "src" / "main.rs").is_file():
+        m = re.search(r"(?ms)^\[package\].*?^\s*name\s*=\s*['\"]([^'\"]+)['\"]", cargo)
+        return not _is_mcp_bin(m.group(1)) if m else True
+    return "[[bin]]" in cargo
+
+
 def _swift_executables(repo: Path) -> list[tuple[Path, str]]:
     found: list[tuple[Path, str]] = []
     candidates = [repo / "Package.swift"] + [p for p in sorted(repo.glob("*/Package.swift"))
@@ -258,7 +311,7 @@ def detect_shapes(repo: Path) -> list[str]:
                 for key in ("dependencies", "devDependencies"):
                     if isinstance(data.get(key), dict):
                         deps |= set(data[key].keys())
-                if data.get("bin"):
+                if _has_cli_pkg_bin(data.get("bin")):
                     shapes.add("cli")
                 has_web_dep = bool(deps & WEB_DEPS)
                 has_api_dep = bool(deps & API_DEPS)
@@ -274,7 +327,7 @@ def detect_shapes(repo: Path) -> list[str]:
                     else:
                         shapes.add("web")
         py = d / "pyproject.toml"
-        if py.is_file() and re.search(r"^\[(project\.scripts|tool\.poetry\.scripts)\]", _read(py), re.M):
+        if py.is_file() and _has_cli_pyproject_scripts(_read(py)):
             shapes.add("cli")
         if any((d / cfg).is_file() for cfg in WEB_CONFIGS):
             shapes.add("web")
@@ -296,12 +349,13 @@ def detect_shapes(repo: Path) -> list[str]:
         if "spring-boot" in text or re.search(r"\bapplication\b", text):
             shapes.add("api")
 
-    if (repo / "main.py").is_file() or _exec_bins(repo) or find_cli_spec(repo):
+    if (repo / "main.py").is_file() or any(not _is_mcp_bin(p.name) for p in _exec_bins(repo)) or find_cli_spec(repo):
         shapes.add("cli")
-    if (repo / "go.mod").is_file() and ((repo / "main.go").is_file() or any(repo.glob("cmd/*/main.go"))):
+    if (repo / "go.mod").is_file() and ((repo / "main.go").is_file() or any(
+            not _is_mcp_bin(p.parent.name) for p in repo.glob("cmd/*/main.go"))):
         shapes.add("cli")
     cargo = _read(repo / "Cargo.toml")
-    if cargo and ("[[bin]]" in cargo or (repo / "src" / "main.rs").is_file()):
+    if _has_cli_cargo_bin(repo, cargo):
         shapes.add("cli")
 
     if (sorted(repo.glob("*.xcodeproj")) or sorted(repo.glob("*/*.xcodeproj"))
@@ -364,16 +418,25 @@ def verify_cmd(repo: Path, cfg: dict[str, str] | None = None) -> str:
     return agent_config.pick(cfg, "verifyCmd") or DEFAULT_CMD
 
 
-def shape_warnings(repo: Path, shapes: list[str], script: Path, helpers: list[str],
-                   cli_spec: Path | None) -> list[str]:
-    if not shapes:
-        return []
+def _verify_source(repo: Path, script: Path, helpers: list[str]) -> str:
     parts = [_read(script)]
     for rel in helpers:
         p = repo / rel
         if p.suffix in CODE_SUFFIXES and p.is_file():
             parts.append(_read(p))
-    src = "\n".join(parts).lower()
+    return "\n".join(parts).lower()
+
+
+def _cli_spec_invoked(src: str, cli_spec: Path) -> bool:
+    return "check_cli" in src or cli_spec.name.lower() in src
+
+
+def shape_warnings(repo: Path, shapes: list[str], script: Path, helpers: list[str],
+                   cli_spec: Path | None, cli_spec_committed: bool = False,
+                   src: str | None = None) -> list[str]:
+    if not shapes:
+        return []
+    src = _verify_source(repo, script, helpers) if src is None else src
     rel_script = str(script.relative_to(repo))
     playtest_has_browser = False
     if (repo / playtest.CONFIG).is_file():
@@ -386,8 +449,8 @@ def shape_warnings(repo: Path, shapes: list[str], script: Path, helpers: list[st
     out: list[str] = []
     if "cli" in shapes:
         if cli_spec is not None:
-            rel_spec = str(cli_spec.relative_to(repo))
-            if "check_cli" not in src and cli_spec.name.lower() not in src:
+            if not cli_spec_committed and not _cli_spec_invoked(src, cli_spec):
+                rel_spec = str(cli_spec.relative_to(repo))
                 out.append(f"cli shape has {rel_spec} but {rel_script} never runs check_cli.py")
         else:
             out.append(f"cli shape has no {CLI_SPEC_PATHS[0]} (add one so check_cli.py checks --help, --json, and --dry-run)")
@@ -451,8 +514,9 @@ def static_check(repo: Path, cfg: dict[str, str] | None = None, strict_shapes: b
             problems.append(f"{rel_skill} is not committed")
         problems.append(f"verify command {cmd!r} must start with a file inside the repo, such as scripts/verify")
         return result
+    rel_spec = str(cli_spec.relative_to(repo)) if cli_spec is not None else None
     folder = os.path.dirname(script)
-    known = tracked(repo, rel_skill, *([folder or script] if script else []))
+    known = tracked(repo, rel_skill, *([folder or script] if script else []), *([rel_spec] if rel_spec else []))
     if rel_skill not in known:
         problems.append(f"{rel_skill} is not committed")
     if not argv:
@@ -476,7 +540,12 @@ def static_check(repo: Path, cfg: dict[str, str] | None = None, strict_shapes: b
             playtest.load_config(repo)
         except playtest.ConfigError as e:
             problems.append(str(e))
-    warnings.extend(shape_warnings(repo, shapes, path, helpers, cli_spec))
+    src = _verify_source(repo, path, helpers)
+    cli_spec_committed = bool(rel_spec and rel_spec in known)
+    if cli_spec is not None and cli_spec_committed and not _cli_spec_invoked(src, cli_spec):
+        problems.append(f"committed CLI spec {rel_spec} is never invoked by {script} (run check_cli.py)")
+    warnings.extend(shape_warnings(repo, shapes, path, helpers, cli_spec,
+                                   cli_spec_committed=cli_spec_committed, src=src))
     if strict_shapes:
         problems.extend(warnings)
     return result
@@ -535,8 +604,46 @@ def coverage_zero_key(line: dict) -> str | None:
     return None
 
 
-def output_check(stdout: str, code: int, repo: Path) -> dict:
+SHAPE_CHECK_PATTERNS = {
+    "web": re.compile(
+        r"(?<![a-z0-9])(?:web|page|pages|browser|ui|dom|aria|chrome|chromium|playwright|puppeteer|"
+        r"screenshot|playtest|site|render|desktop|mobile|layout|e2e|html)(?![a-z0-9])"),
+    "api": re.compile(
+        r"(?<![a-z0-9])(?:api|route|routes|http|https|endpoint|endpoints|health|rest|graphql|"
+        r"webhook|server|openapi|proxy|ping|get|post|put|delete|patch)(?![a-z0-9])"),
+    "cli": re.compile(
+        r"(?<![a-z0-9])(?:cli|cmd|command|commands|bin|ctl|help|flags|action|subcommand)(?![a-z0-9])"),
+    "native": re.compile(
+        r"(?<![a-z0-9])(?:core|swift|xcode|native|app|macos|ios|package|packages|unit|build|"
+        r"launch|socket|sim|simulator|service)(?![a-z0-9])"),
+    "daemon": re.compile(
+        r"(?<![a-z0-9])(?:daemon|worker|job|jobs|cron|health|ping|socket|ctl|launchd|plist|"
+        r"service|scheduler|watcher|loop|agent|process|processes|stopped|backup|sync|poll)(?![a-z0-9])"),
+}
+
+
+def shape_output_warnings(shapes: list[str], checks: list[dict]) -> list[str]:
+    if not shapes:
+        return []
+    non_cov_ran = [c for c in checks if not check_skipped(c) and not is_coverage_check(c)]
+    if not non_cov_ran:
+        return []
+    ran = [c for c in non_cov_ran if check_name(c) != "tree"]
+    labels = [f"{c.get('layer', '') if isinstance(c.get('layer'), str) else ''} {check_name(c)}".lower() for c in ran]
+    ran_names = [check_name(c) for c in non_cov_ran if check_name(c)]
+    shown = ", ".join(ran_names[:6]) + (f", +{len(ran_names) - 6} more" if len(ran_names) > 6 else "")
+    out: list[str] = []
+    for shape in shapes:
+        pat = SHAPE_CHECK_PATTERNS.get(shape)
+        if pat and not any(pat.search(label) for label in labels):
+            out.append(f"{shape} shape has no emitted {shape} check in verify output (ran: {shown or 'none'})")
+    return out
+
+
+def output_check(stdout: str, code: int, repo: Path, shapes: list[str] | None = None,
+                 strict_shapes: bool = False, cli_spec_committed: bool = False) -> dict:
     problems: list[str] = []
+    warnings: list[str] = []
     checks: list[dict] = []
     summary = None
     lines = [l for l in stdout.splitlines() if l.strip()]
@@ -560,7 +667,7 @@ def output_check(stdout: str, code: int, repo: Path) -> dict:
             if i != len(lines):
                 problems.append(f"the summary is line {i} of {len(lines)}: it must be the last stdout line")
     result = {"exit": code, "checks": len(checks), "summary": summary.get("summary") if summary else None,
-              "artifacts": summary.get("artifacts") if summary else None, "problems": problems}
+              "artifacts": summary.get("artifacts") if summary else None, "problems": problems, "warnings": warnings}
     if summary is None:
         problems.append('no {"event": "summary"} line on stdout')
         return result
@@ -653,10 +760,20 @@ def output_check(stdout: str, code: int, repo: Path) -> dict:
                 if zero_key is not None:
                     problems.append(f"coverage check {check_name(c)!r} passed with {zero_key}=0 "
                                     "(vacuously true: discovery found nothing to check)")
+    if shapes:
+        shape_warns = shape_output_warnings(shapes, checks)
+        if cli_spec_committed:
+            problems.extend(w for w in shape_warns if w.startswith("cli shape "))
+            warnings.extend(w for w in shape_warns if not w.startswith("cli shape "))
+        else:
+            warnings.extend(shape_warns)
+        if strict_shapes:
+            problems.extend(warnings)
     return result
 
 
-def run_check(repo: Path, timeout: int) -> dict:
+def run_check(repo: Path, timeout: int, shapes: list[str] | None = None,
+              strict_shapes: bool = False, cli_spec_committed: bool | None = None) -> dict:
     cmd = verify_cmd(repo)
     try:
         argv = shlex.split(cmd)
@@ -670,7 +787,12 @@ def run_check(repo: Path, timeout: int) -> dict:
         return {"exit": None, "problems": [f"{cmd} did not finish in {timeout}s"]}
     except OSError as e:
         return {"exit": None, "problems": [f"{cmd} could not start: {e}"]}
-    out = output_check(r.stdout, r.returncode, repo)
+    detected = detect_shapes(repo) if shapes is None else shapes
+    if cli_spec_committed is None:
+        cli_spec = find_cli_spec(repo)
+        cli_spec_committed = bool(cli_spec and str(cli_spec.relative_to(repo)) in tracked(repo, str(cli_spec.relative_to(repo))))
+    out = output_check(r.stdout, r.returncode, repo, shapes=detected,
+                       strict_shapes=strict_shapes, cli_spec_committed=cli_spec_committed)
     out["seconds"] = round(time.monotonic() - t, 1)
     art = out.get("artifacts")
     if art and not out["problems"]:
@@ -815,15 +937,19 @@ def main(argv: list[str]) -> int:
     result["runtime"] = runtime_markers(top)
     ok = not result["problems"]
     if a.run or a.output is not None:
+        cli_spec = find_cli_spec(top)
+        cli_spec_committed = bool(cli_spec and str(cli_spec.relative_to(top)) in tracked(top, str(cli_spec.relative_to(top))))
         if a.output is not None:
             try:
                 stdout = Path(a.output).read_text(encoding="utf-8", errors="replace")
             except OSError as e:
                 print(f"check_verify: cannot read {a.output}: {e}", file=sys.stderr)
                 return 2
-            run = output_check(stdout, a.exit_code, top)
+            run = output_check(stdout, a.exit_code, top, shapes=result["shapes"],
+                               strict_shapes=a.strict_shapes, cli_spec_committed=cli_spec_committed)
         else:
-            run = run_check(top, a.timeout)
+            run = run_check(top, a.timeout, shapes=result["shapes"],
+                            strict_shapes=a.strict_shapes, cli_spec_committed=cli_spec_committed)
         result["run"] = run
         ok = ok and not run["problems"]
     result["ok"] = ok

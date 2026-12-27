@@ -90,6 +90,96 @@ ACT_JS = r"""((step) => {
   return 'done';
 })"""
 
+LAYOUT_JS = r"""(() => {
+  if (!document.body || (location.protocol !== 'http:' && location.protocol !== 'https:')) return [];
+  const vw = window.innerWidth, vh = window.innerHeight;
+  if (!vw || !vh) return [];
+  const path = (el) => {
+    const parts = [];
+    for (; el && el.nodeType === 1 && el !== document.documentElement; el = el.parentElement) {
+      if (el.id && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) {
+        parts.unshift('#' + CSS.escape(el.id));
+        break;
+      }
+      const same = [...el.parentElement.children].filter((x) => x.tagName === el.tagName);
+      parts.unshift(el.tagName.toLowerCase() + ':nth-of-type(' + (same.indexOf(el) + 1) + ')');
+    }
+    return parts.join('>');
+  };
+  const isSrOnly = (s, r) => (
+    (r.width <= 1 && r.height <= 1)
+    || s.clip === 'rect(0px, 0px, 0px, 0px)'
+    || (s.clipPath && s.clipPath.startsWith('inset(50%'))
+  );
+  const hiddenByAncestor = (el) => {
+    for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+      const ps = getComputedStyle(p);
+      if (ps.display === 'none' || ps.visibility === 'hidden' || parseFloat(ps.opacity) === 0) return true;
+      const pr = p.getBoundingClientRect();
+      if ((ps.overflowX === 'hidden' || ps.overflowX === 'clip') && pr.width <= 1) return true;
+      if ((ps.overflowY === 'hidden' || ps.overflowY === 'clip') && pr.height <= 1) return true;
+    }
+    return false;
+  };
+  const out = [];
+  const doc = document.documentElement;
+  if (doc && doc.scrollWidth > vw + 1) {
+    out.push(['layout-overflow', 'horizontal overflow on ' + location.pathname
+      + ': scrollWidth ' + doc.scrollWidth + ' > innerWidth ' + vw]);
+  }
+  const skipClip = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'SCRIPT', 'STYLE',
+    'NOSCRIPT', 'SVG', 'CANVAS', 'IMG', 'VIDEO', 'AUDIO', 'IFRAME']);
+  let clipped = null;
+  for (const el of document.body.querySelectorAll('*')) {
+    if (skipClip.has(el.tagName)) continue;
+    const s = getComputedStyle(el);
+    const clipX = (s.overflowX === 'hidden' || s.overflowX === 'clip') && s.textOverflow !== 'ellipsis';
+    const clipY = (s.overflowY === 'hidden' || s.overflowY === 'clip')
+      && (!s.webkitLineClamp || s.webkitLineClamp === 'none');
+    if (!clipX && !clipY) continue;
+    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) continue;
+    const r = el.getBoundingClientRect();
+    if (isSrOnly(s, r) || el.clientWidth <= 1 || el.clientHeight <= 1 || hiddenByAncestor(el)) continue;
+    if (!((el.innerText || '').trim())) continue;
+    if ((clipX && el.scrollWidth > el.clientWidth + 2) || (clipY && el.scrollHeight > el.clientHeight + 2)) {
+      clipped = el;
+    }
+  }
+  if (clipped) {
+    out.push(['layout-clipped', 'clipped text on ' + location.pathname + ' at ' + path(clipped)
+      + ' (' + clipped.scrollWidth + 'x' + clipped.scrollHeight + ' > '
+      + clipped.clientWidth + 'x' + clipped.clientHeight + ')']);
+  }
+  const scrollAxes = (el) => {
+    let x = false, y = false;
+    for (let p = el.parentElement; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+      const ps = getComputedStyle(p);
+      if (ps.overflowX === 'auto' || ps.overflowX === 'scroll') x = true;
+      if (ps.overflowY === 'auto' || ps.overflowY === 'scroll') y = true;
+    }
+    return {x, y};
+  };
+  for (const el of document.querySelectorAll('button,input[type=button],input[type=submit],input[type=reset],[role=button]')) {
+    if (el.disabled) continue;
+    const s = getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) continue;
+    const r = el.getBoundingClientRect();
+    if ((!r.width && !r.height) || isSrOnly(s, r) || hiddenByAncestor(el)) continue;
+    const fixed = s.position === 'fixed';
+    const axes = fixed ? {x: false, y: false} : scrollAxes(el);
+    const docTop = r.top + window.scrollY;
+    const offH = !axes.x && (r.left < -1 || r.right > vw + 1);
+    const offV = fixed ? (r.top < -1 || r.bottom > vh + 1) : (!axes.y && docTop < -1);
+    if (offH || offV) {
+      out.push(['layout-offscreen', 'off-viewport button on ' + location.pathname + ' at ' + path(el)
+        + ' (' + Math.round(r.left) + '..' + Math.round(r.right) + 'x'
+        + Math.round(r.top) + '..' + Math.round(r.bottom) + ' in ' + vw + 'x' + vh + ')']);
+      break;
+    }
+  }
+  return out;
+})()"""
+
 
 class BrowserError(Exception):
     pass
@@ -267,6 +357,12 @@ class Browser:
         found = self.evaluate(PAGE_JS)
         return found if isinstance(found, dict) else {"path": "", "origin": "", "els": []}
 
+    def layout_problems(self) -> list[tuple[str, str]]:
+        found = self.evaluate(LAYOUT_JS)
+        if not isinstance(found, list):
+            return []
+        return [(str(item[0]), str(item[1])) for item in found if isinstance(item, list) and len(item) == 2]
+
     def act(self, step: dict) -> list[tuple[str, str]]:
         self.problems, self.inflight, self.last_event = [], set(), 0.0
         if step["act"] == "goto":
@@ -276,6 +372,8 @@ class Browser:
         else:
             self.evaluate(f"{ACT_JS}({json.dumps(step)})")
         self.settle()
+        if not any(k in ("page-crash", "page-load") for k, _ in self.problems):
+            self.problems.extend(self.layout_problems())
         return self.problems
 
     def screenshot(self, path: Path) -> bool:
