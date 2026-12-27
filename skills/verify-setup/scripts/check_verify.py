@@ -31,6 +31,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(os.path.realpath(__file__)).parents[3] / "hooks"))
 import agent_config  # noqa: E402
 
+sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent))
+import playtest  # noqa: E402
+
 DEFAULT_CMD = "scripts/verify smoke"
 SECTIONS = ("## Rule", "## When", "## Commands", "## Read the output", "## What it checks")
 RUN_TIMEOUT = 1800
@@ -219,6 +222,11 @@ def static_check(repo: Path, cfg: dict[str, str] | None = None) -> dict:
     helpers = sorted(k for k in known if folder and k.startswith(folder + "/") and k != script)
     if not has_coverage_source(repo, path, helpers):
         problems.append(f"no coverage check: neither {script} nor the tracked files next to it name 'coverage'")
+    if (repo / playtest.CONFIG).is_file():
+        try:
+            playtest.load_config(repo)
+        except playtest.ConfigError as e:
+            problems.append(str(e))
     return result
 
 
