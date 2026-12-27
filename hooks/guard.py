@@ -108,6 +108,9 @@ Rules (each one names the CLAUDE.md section it enforces):
   chrome-headless-screenshot  Bash that invokes Chrome or Chromium directly with --screenshot,
                     --virtual-time-budget or --dump-dom: bare headless Chrome hangs on SSE, WebSocket
                     and rAF pages; use a bounded CDP or Playwright screenshot script instead
+  overnight-paused  an edit, a git write or a worktree removal in a worktree that overnight.py paused, or a push or
+                    branch delete that names its branch from elsewhere. Ends at the pause time or on resume
+                                                                              ("Branching")
 """
 import base64, glob, json, os, posixpath, re, shlex, subprocess, sys, time
 
@@ -611,6 +614,32 @@ def check_home_child(path, p, copilot=False):
         return None
 
 
+PAUSED_GIT_WRITES = frozenset({"add", "stage", "am", "apply", "checkout", "cherry-pick", "clean", "commit", "merge", "mv",
+                               "pull", "push", "rebase", "reset", "restore", "revert", "rm", "stash", "switch"})
+
+
+def check_overnight(path, sub="", rest=()):
+    _, _, common, top = repo_info(path)
+    paused = agent_config.overnight_paused(common) if common else {}
+    if not paused:
+        return None
+    names = [a for a in rest if not a.startswith("-")]
+    hit = None
+    if not sub or sub in PAUSED_GIT_WRITES:
+        if not (sub == "stash" and names[:1] in (["list"], ["show"])):
+            hit = paused.get(os.path.realpath(top)) if top else None
+    if not hit and (sub == "push" or (sub == "branch" and any(re.match(r"-[a-zA-Z]*[dDmMfC]|--(?:delete|move|force)", a) for a in rest))):
+        named = {a.split(":")[-1].lstrip("+").removeprefix("refs/heads/") for a in names}
+        hit = next((e for e in paused.values() if e.get("branch") in named), None)
+    if not hit and sub == "worktree" and names[:1] in (["remove"], ["move"]) and len(names) > 1:
+        hit = paused.get(os.path.realpath(os.path.join(path, os.path.expanduser(names[1]))))
+    if not hit:
+        return None
+    return decide("deny", f"overnight-paused: {hit.get('branch') or hit.get('path')} is paused until {hit.get('until_text')} "
+                          f"and stays as it was left. Work in another worktree. Only when Fernando asks to go on: "
+                          f"python3 ~/.claude/scripts/overnight.py resume {shlex.quote(str(hit.get('path')))}")
+
+
 def check_edit(path, cwd=None):
     if not path:
         return None
@@ -629,6 +658,9 @@ def check_edit(path, cwd=None):
     if absp.startswith(LIVE_EDIT_ROOTS) or is_scratch_path(absp):
         return None
     in_repo, solo, shared = repo_state(absp)
+    held = check_overnight(absp) if in_repo else None
+    if held:
+        return held
     if in_repo and shared and not solo:
         return decide("deny", f"shared-checkout: {absp} is in the shared checkout of a team-mode repo. "
                               "Run the setup block in CLAUDE.md 'Branching' and edit in your worktree. "
@@ -2134,6 +2166,10 @@ def check_bash(cmd, cwd, transcript_path=None):
                 return decide("deny", "no-verify: never skip hooks. Fix what the hook reports.")
             if sub == "commit" and any(re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in rest):
                 return decide("deny", "no-verify: git commit -n skips hooks. Fix what the hook reports.")
+            if sub in PAUSED_GIT_WRITES or sub in ("branch", "worktree"):
+                r = check_overnight(state(cdir)[0], sub, rest)
+                if r:
+                    return r
             if sub in ("add", "stage"):
                 found, dynamic = staged_secrets(state(cdir)[0], rest, "`" in body and add_has_backtick(body))
                 if found:
@@ -2472,10 +2508,18 @@ def check_solo_merge_verify_step(d, tp, switched_branch=None):
     return None
 
 
+def agent_entries(ti):
+    return ti["subagents"] if isinstance(ti.get("subagents"), list) else [ti]
+
+
 def check_parallel_isolation(p):
     tool, ti = p.get("tool_name", ""), p.get("tool_input") or {}
     if tool not in OFFLOAD_AGENT_TOOLS and tool != "mcp__t3-code__delegate_task":
         return None
+    return next((r for r in map(unisolated_builder, agent_entries(ti)) if r), None)
+
+
+def unisolated_builder(ti):
     sub_type = str(ti.get("subagent_type") or ti.get("TypeName") or "").strip().lower()
     if sub_type in READONLY_SUBAGENTS:
         return None
@@ -3362,6 +3406,14 @@ def log_decision(r, tool, cwd, agent):
         pass
 
 
+def antigravity_fields(args):
+    out = dict(args)
+    for src, dst in ANTIGRAVITY_FIELDS:
+        if src in out and dst not in out:
+            out[dst] = out[src]
+    return out
+
+
 def antigravity_payload(p):
     tc = p.get("toolCall") if isinstance(p.get("toolCall"), dict) else {}
     raw_tool = str(tc.get("name") or "")
@@ -3390,9 +3442,16 @@ def antigravity_payload(p):
         else:
             tool = ANTIGRAVITY_TOOLS.get(raw_tool.lower(), raw_tool)
         ti = dict(raw_args)
-        for src, dst in ANTIGRAVITY_FIELDS:
-            if src in ti and dst not in ti:
-                ti[dst] = ti[src]
+        ti = antigravity_fields(ti)
+        if tool == "Agent":
+            entries = ti.get("Subagents")
+            if isinstance(entries, str):
+                try:
+                    entries = json.loads(entries)
+                except ValueError:
+                    entries = None
+            if isinstance(entries, list) and entries:
+                ti["subagents"] = [antigravity_fields(e) for e in entries if isinstance(e, dict)]
         if tool == "MultiEdit" and "edits" not in ti and isinstance(ti.get("ReplacementChunks"), list):
             ti["edits"] = [
                 {

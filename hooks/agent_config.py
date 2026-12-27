@@ -1,5 +1,8 @@
+import json
+import os
 import re
 import subprocess
+import time
 
 PREFIXES = ("agent", "claude")
 BOOL_TRUE = frozenset(("true", "yes", "on"))
@@ -116,6 +119,17 @@ def both(key, repo=None, *flags):
         cfg = read_all(repo, *rest, pattern=rf"^(agent|claude)\.{re.escape(key)}$")
         return both_raw(cfg, key, is_bool)
     return tuple(_git_get(p + "." + key, repo, flags)[1] for p in PREFIXES)
+
+
+def overnight_paused(common_dir, now=None):
+    try:
+        with open(os.path.join(common_dir, "overnight.json"), encoding="utf-8") as fh:
+            state = json.load(fh)
+        paused = state["paused"]
+        live = float(state["until"]) > (time.time() if now is None else now)
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    return paused if live and isinstance(paused, dict) else {}
 
 
 def pick(cfg, key):
