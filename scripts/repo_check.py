@@ -236,20 +236,6 @@ def repo_probe(repo):
     return top, git_dir, common, squash, active
 
 
-def in_progress(repo):
-    args = ["rev-parse"]
-    for name in IN_PROGRESS:
-        args.extend(["--git-path", name])
-    out = git(repo, *args)
-    if not out:
-        return None
-    for name, path in zip(IN_PROGRESS, out.splitlines()):
-        p = path.strip()
-        if p and os.path.exists(os.path.join(repo, p)):
-            return name
-    return None
-
-
 class Change:
 
     def __init__(self, repo, new=None, old=None, git_dir=None, common_dir=None, squash=None):

@@ -1099,10 +1099,6 @@ def _python_token_iter(text):
     return generate_tokens(readline)
 
 
-def _python_tokens(text):
-    return list(_python_token_iter(text))
-
-
 def _lex_python(text, starts=None):
     (_, token_error, _, _, COMMENT, STRING, NEWLINE, NL, _INDENT, DEDENT, OP, NAME,
      ENDMARKER, _ENCODING, IGNORE_KINDS) = _py_tok()
