@@ -827,6 +827,30 @@ class ShapeAndCliSpecTests(unittest.TestCase):
         self.assertTrue(has(st["problems"], "is not a JSON object"))
         self.assertTrue(has(st["warnings"], "web shape has no browser/ARIA driver check"))
 
+    def test_playtest_json_requires_playtest_wiring(self):
+        cfg = json.dumps({"actions": [{"name": "ok", "run": ["true"]}]})
+        r = self.repo(runtime=False)
+        r.write("scripts/playtest.json", cfg)
+        r.commit()
+        st = cv.static_check(r.root)
+        self.assertIn("scripts/playtest.json exists but scripts/verify does not run playtest.py", st["problems"])
+
+        r.write("scripts/verify", GOOD_VERIFY + '\nCFG = "scripts/playtest.json"\n', mode=0o755)
+        r.commit()
+        st_mention = cv.static_check(r.root)
+        self.assertIn("scripts/playtest.json exists but scripts/verify does not run playtest.py", st_mention["problems"])
+
+        r.write("scripts/verify", GOOD_VERIFY + "\n# python3 ~/.claude/skills/verify-setup/scripts/playtest.py .\n",
+                mode=0o755)
+        r.commit()
+        self.assertEqual(cv.static_check(r.root)["problems"], [])
+
+        r_helper = self.repo(runtime=False)
+        r_helper.write("scripts/playtest.json", cfg)
+        r_helper.write("scripts/verifylib/play.py", 'CMD = ["python3", "playtest.py"]\n')
+        r_helper.commit()
+        self.assertEqual(cv.static_check(r_helper.root)["problems"], [])
+
     def test_api_and_daemon_warnings_are_not_masked_by_status_word(self):
         status_verify = GOOD_VERIFY.replace('"ok": True', '"status": "pass"')
         r = self.repo(runtime=False, verify=status_verify)

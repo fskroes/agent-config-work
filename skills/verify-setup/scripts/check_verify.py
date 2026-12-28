@@ -818,8 +818,19 @@ def _verify_source(repo: Path, script: Path, helpers: list[str]) -> str:
     return "\n".join(parts).lower()
 
 
+PLAYTEST_INVOKED = re.compile(
+    r"playtest\.py\b|\b(?:import\s+playtest|from\s+playtest\s+import)\b|"
+    r"(?<![\w.-])playtest\.(?!json\b)[a-z_]\w*|\bplaytest\s+--|"
+    r"(?:^|[/\s\"'])scripts/playtest(?![.\w-])"
+)
+
+
 def _cli_spec_invoked(src: str, cli_spec: Path) -> bool:
     return "check_cli" in src or cli_spec.name.lower() in src
+
+
+def _playtest_invoked(src: str) -> bool:
+    return bool(PLAYTEST_INVOKED.search(src))
 
 
 def shape_warnings(repo: Path, shapes: list[str], script: Path, helpers: list[str],
@@ -934,12 +945,14 @@ def static_check(repo: Path, cfg: dict[str, str] | None = None, strict_shapes: b
     helpers = sorted(k for k in known if folder and k.startswith(folder + "/") and k != script)
     if not has_coverage_source(repo, path, helpers):
         problems.append(f"no coverage check: neither {script} nor the tracked files next to it name 'coverage'")
+    src = _verify_source(repo, path, helpers)
     if (repo / playtest.CONFIG).is_file():
         try:
             playtest.load_config(repo)
         except playtest.ConfigError as e:
             problems.append(str(e))
-    src = _verify_source(repo, path, helpers)
+        if not _playtest_invoked(src):
+            problems.append(f"{playtest.CONFIG} exists but {script} does not run playtest.py")
     cli_spec_committed = bool(rel_spec and rel_spec in known)
     if cli_spec is not None and cli_spec_committed and not _cli_spec_invoked(src, cli_spec):
         problems.append(f"committed CLI spec {rel_spec} is never invoked by {script} (run check_cli.py)")
