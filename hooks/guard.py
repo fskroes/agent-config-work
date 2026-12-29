@@ -152,7 +152,15 @@ SELF_MERGE_CONFIG = ("self-merge-config: Fernando sets agent.selfMerge, verifyCm
 PR_STEWARD_STATE_DIR = os.path.join(HOME, ".local", "state", "pr-steward")
 PR_APPROVE_BIN_RE = re.compile(r"(?:^|/)pr[-_]approve(?:\.py)?$", re.I)
 PR_APPROVE_TEXT_RE = re.compile(r"\bpr[-_]approve(?:\.py)?\b|\bhuman_approval\b|pr-steward", re.I)
-PR_APPROVE_RUNNERS = {"python", "python3", "perl", "ruby", "node", "osascript", "php", "uv", "pipx", "bash", "sh", "zsh"}
+PR_APPROVE_INTERPRETER_RE = re.compile(
+    r"^(?:python(?:\d+(?:\.\d+)*)?|pypy3?(?:\.\d+)*|perl(?:\d+(?:\.\d+)*)?|ruby(?:\d+(?:\.\d+)*)?|"
+    r"node(?:js)?|deno|bun|osascript|php(?:\d+(?:\.\d+)*)?|uv|pipx|bash|sh|zsh|dash|ksh)$",
+    re.I,
+)
+PR_APPROVE_SAFE_BIN_ARG_CMDS = (
+    {"git", "gh", "chmod", "cp", "mv", "rm", "ln", "install", "rsync", "ditto",
+     "sed", "awk", "gawk", "sort", "tee", "touch", "ruff", "flake8", "black", "mypy", "pylint", "pytest", "shellcheck"}
+)
 PR_APPROVE_MSG = ("pr-approve: only Fernando may run pr_approve.py or write human_approval in "
                   "~/.local/state/pr-steward/. Give Fernando the exact pr_approve.py command to run.")
 GH_VALUE_FLAGS = ("-R", "--repo", "--hostname")
@@ -673,6 +681,42 @@ def in_pr_steward_state(path, cwd=None):
     return False
 
 
+def _strip_pr_approve_wrappers(toks):
+    wrapper_names = set(RUNNERS) | WRAPPERS | MORE_WRAPPERS | {"gtimeout", "arch", "xcrun"}
+    while toks:
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", toks[0]):
+            toks = toks[1:]
+            continue
+        base = os.path.basename(toks[0])
+        if base not in wrapper_names:
+            break
+        toks = toks[1:]
+        vopts = set(RUNNERS.get(base, ())) | set(VALUE_OPTS.get(base, ()))
+        while toks and toks[0].startswith("-"):
+            flag = toks[0]
+            if base == "env" and flag == "-S" and len(toks) > 1:
+                try:
+                    split_s = shlex.split(toks[1])
+                except ValueError:
+                    split_s = toks[1].split()
+                toks = split_s + toks[2:]
+                break
+            if base == "env" and flag.startswith("-S") and len(flag) > 2:
+                try:
+                    split_s = shlex.split(flag[2:])
+                except ValueError:
+                    split_s = flag[2:].split()
+                toks = split_s + toks[1:]
+                break
+            toks = toks[2:] if flag in vopts else toks[1:]
+        if base in ("timeout", "gtimeout") and toks:
+            toks = toks[1:]
+        if base == "env":
+            while toks and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", toks[0]):
+                toks = toks[1:]
+    return toks
+
+
 def pr_approve_bash(cmd, cwd, depth=0):
     low = cmd.lower()
     if (
@@ -705,6 +749,16 @@ def pr_approve_bash(cmd, cwd, depth=0):
         if toks[0] == "cd" and len(toks) > 1:
             cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(os.path.expandvars(toks[1]))))
             continue
+        if PR_APPROVE_BIN_RE.search(os.path.basename(toks[0])):
+            return True
+        if any(c.isspace() for c in toks[0]):
+            try:
+                toks = shlex.split(toks[0]) + toks[1:]
+            except ValueError:
+                toks = toks[0].split() + toks[1:]
+        toks = _strip_pr_approve_wrappers(toks)
+        if not toks:
+            continue
         sub, _, cdir = strip_git(toks) if os.path.basename(toks[0]) == "git" else (None, [], None)
         base = os.path.join(cwd, os.path.expanduser(cdir)) if cdir else cwd
         head, args, i = None, [], 0
@@ -729,22 +783,28 @@ def pr_approve_bash(cmd, cwd, depth=0):
             continue
         if PR_APPROVE_BIN_RE.search(head):
             return True
-        if head in PR_APPROVE_RUNNERS:
+        is_interp = bool(PR_APPROVE_INTERPRETER_RE.fullmatch(head))
+        if is_interp:
             prev = ""
             for a in args:
                 if PR_APPROVE_BIN_RE.search(a):
                     return True
                 if prev == "-m" and re.fullmatch(r"(?:[\w.]+\.)?pr[-_]approve", a, re.I):
                     return True
-                if prev in ("-c", "-e") and PR_APPROVE_TEXT_RE.search(a):
+                if (prev in ("-c", "-e") or re.fullmatch(r"-[a-z]*[ce][a-z]*", prev, re.I)) and PR_APPROVE_TEXT_RE.search(a):
+                    return True
+                if a.startswith(("-c", "-e")) and len(a) > 2 and PR_APPROVE_TEXT_RE.search(a[2:]):
                     return True
                 prev = a
-            if heredocs and head in LOG_INTERPRETERS and PR_APPROVE_TEXT_RE.search(heredocs):
+            if heredocs and PR_APPROVE_TEXT_RE.search(heredocs):
+                return True
+        elif head not in LOG_READERS and head not in PR_APPROVE_SAFE_BIN_ARG_CMDS:
+            if any(PR_APPROVE_BIN_RE.search(a) for a in args):
                 return True
         named = [n for n, a in enumerate(args) if is_state_path(a.split("=", 1)[-1], base)]
         in_text = [n for n, a in enumerate(args) if n not in named
                    and any(is_state_path(p, base) for p in re.findall(r"[^\s'\"(),;{}<>]+", a))]
-        if in_text and (head in LOG_INTERPRETERS or head in LOG_PROGRAMS):
+        if in_text and (is_interp or head in LOG_INTERPRETERS or head in LOG_PROGRAMS):
             return True
         if not named:
             continue
