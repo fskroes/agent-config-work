@@ -53,6 +53,7 @@ TRUST_EXACT = frozenset({
     "scripts/check.sh",
     "scripts/review_policy.py",
     "scripts/make-signing-cert.sh",
+    "claude/agents.md",
     "claude/hooks/guard.py",
     "claude/scripts/self-merge.sh",
     "claude/scripts/review_policy.py",

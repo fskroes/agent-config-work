@@ -12,6 +12,7 @@
 - `REVIEW.md`
 - `install.sh`
 - `.github/workflows/**`
+- `claude/AGENTS.md`
 - `claude/hooks/**`
 - `claude/scripts/review_policy.py`
 
