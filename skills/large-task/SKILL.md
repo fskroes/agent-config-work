@@ -27,7 +27,7 @@ Invoke after a `large` triage (or splittable `medium`) and after every compactio
 
 **The loop, for every task triaged large:**
 
-1. **Decompose and fan out.** Run independent units in parallel. Every new feature gets a variant tournament, no exceptions (2-3 competing builders on the same unit). A small codebase or a session USD cap does not cancel the tournament. If the cap cannot fit 2 builders plus the critic budget, say so in the triage block and stop. Do not build solo.
+1. **Decompose and fan out.** Default: split builders across disjoint units in parallel (one builder per unit). Reserve variant tournaments (2-3 competing builders on the same unit) for UI units or genuinely ambiguous design forks. A small codebase or USD cap does not cancel fan-out; if builders and critics will not fit, stop. Do not build solo.
    - Launch parallel writers with `isolation: "worktree"` (`guard.py` `parallel-isolation`). Because worktree builders start on default branch, the first prompt line is `git switch -C <unit-branch> <task-branch>`, then `git merge-base --is-ancestor <foundation commit> HEAD`. The `git switch -C` line comes before any role line ("You are builder X"): the role goes under it. In a Home Repo child tournament, give each builder `worktree-child.sh <repo> <slug> --variant <a|b|c>` from the committed foundation.
    - Run heavy tests/builds through `capped_run.py`.
    - A worktree does not isolate the scratchpad either. Give each builder its own `scratchpad/<unit>-<variant>/`, never the scratchpad root.
