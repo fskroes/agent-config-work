@@ -111,6 +111,9 @@ Rules (each one names the CLAUDE.md section it enforces):
   overnight-paused  an edit, a git write or a worktree removal in a worktree that overnight.py paused, or a push or
                     branch delete that names its branch from elsewhere. Ends at the pause time or on resume
                                                                               ("Branching")
+  pr-approve        Bash invoking pr_approve.py / pr-approve.py or modifying ~/.local/state/pr-steward/,
+                    or Edit/Write in ~/.local/state/pr-steward/: only Fernando records human_approval
+                                                                              ("Branching")
 """
 import base64, glob, json, os, posixpath, re, shlex, subprocess, sys, time
 
@@ -141,11 +144,17 @@ PROD_REMOTE_OP = re.compile(
     re.I,
 )
 MAIN = ("main", "master")
-SELF_MERGE_KEYS = re.compile(r"(agent|claude)(\.(selfmerge|selfmergeexclude|selfmergemethod|verifycmd|testcmd|verify|home|cleanup|cleanuphome|cleanupcap|comments|offload|claudedelegate))?",
+SELF_MERGE_KEYS = re.compile(r"(agent|claude)(\.(selfmerge|selfmergeexclude|selfmergemethod|verifycmd|testcmd|deploycmd|verify|home|cleanup|cleanuphome|cleanupcap|comments|offload|claudedelegate))?",
                              re.I)
-SELF_MERGE_CONFIG = ("self-merge-config: Fernando sets agent.selfMerge, verifyCmd, testCmd, selfMergeExclude, "
+SELF_MERGE_CONFIG = ("self-merge-config: Fernando sets agent.selfMerge, verifyCmd, testCmd, deployCmd, selfMergeExclude, "
                      "selfMergeMethod, verify, home, cleanup, cleanupHome, cleanupCap, comments, offload and claudeDelegate, never an agent. They decide what merges without Fernando, "
                      "which repos need a verify skill, which repo is the Home Repo, where cleanup issues go and how many may be open, which repo may hold code comments, whether heavy agent work may run on a production host and whether Antigravity may delegate to claudeAgent. The old names claude.<key> count too. Give Fernando the git config command to run with the ! prefix.")
+PR_STEWARD_STATE_DIR = os.path.join(HOME, ".local", "state", "pr-steward")
+PR_APPROVE_BIN_RE = re.compile(r"(?:^|/)pr[-_]approve(?:\.py)?$", re.I)
+PR_APPROVE_TEXT_RE = re.compile(r"\bpr[-_]approve(?:\.py)?\b|\bhuman_approval\b|pr-steward", re.I)
+PR_APPROVE_RUNNERS = {"python", "python3", "perl", "ruby", "node", "osascript", "php", "uv", "pipx", "bash", "sh", "zsh"}
+PR_APPROVE_MSG = ("pr-approve: only Fernando may run pr_approve.py or write human_approval in "
+                  "~/.local/state/pr-steward/. Give Fernando the exact pr_approve.py command to run.")
 GH_VALUE_FLAGS = ("-R", "--repo", "--hostname")
 CHANGES_LOG = os.sep + os.path.join("claude", "agent-metrics", "changes.md")
 CHANGES_LOG_MSG = ("changes-log: changes.md is in the shared checkout of agent-config. A row written here is never "
@@ -640,6 +649,123 @@ def check_overnight(path, sub="", rest=()):
                           f"python3 ~/.claude/scripts/overnight.py resume {shlex.quote(str(hit.get('path')))}")
 
 
+def in_pr_steward_state(path, cwd=None):
+    if not path or any(c.isspace() for c in path):
+        return False
+    expanded = HOME_VAR_RE.sub(lambda _: HOME, path)
+    expanded = os.path.expanduser(expanded)
+    if cwd and not os.path.isabs(expanded):
+        expanded = os.path.join(cwd, expanded)
+    absp = os.path.normpath(os.path.abspath(expanded))
+    try:
+        real = os.path.normpath(os.path.realpath(absp))
+    except (OSError, ValueError):
+        real = absp
+    roots = {os.path.normpath(os.path.abspath(PR_STEWARD_STATE_DIR))}
+    try:
+        roots.add(os.path.normpath(os.path.realpath(PR_STEWARD_STATE_DIR)))
+    except (OSError, ValueError):
+        pass
+    for cand in (absp, real):
+        for root in roots:
+            if cand == root or cand.startswith(root + os.sep):
+                return True
+    return False
+
+
+def pr_approve_bash(cmd, cwd, depth=0):
+    low = cmd.lower()
+    if (
+        "pr_approve" not in low
+        and "pr-approve" not in low
+        and "pr-steward" not in low
+        and "human_approval" not in low
+    ) or depth > 3:
+        return False
+
+    heredoc_bodies = []
+
+    def strip_hd(m):
+        heredoc_bodies.append(m.group(4))
+        return " " + m.group(3) + "\n"
+
+    body = HEREDOC_KEEP_LINE.sub(strip_hd, cmd)
+    heredocs = "\n".join(heredoc_bodies)
+    body = re.sub(r"[0-9]*[<>]&(?:[0-9]+-?|-)", " ", body)
+    body = re.sub(r"&>|>\||>&", ">", body)
+
+    def is_state_path(p, base):
+        if not p or any(c.isspace() for c in p):
+            return False
+        expanded = HOME_VAR_RE.sub(lambda _: HOME, p)
+        full = os.path.join(base, os.path.expanduser(os.path.expandvars(expanded)))
+        return any(in_pr_steward_state(c) for c in (glob.glob(full) if glob.has_magic(full) else [full]))
+
+    for toks in segments(body, depth):
+        if toks[0] == "cd" and len(toks) > 1:
+            cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(os.path.expandvars(toks[1]))))
+            continue
+        sub, _, cdir = strip_git(toks) if os.path.basename(toks[0]) == "git" else (None, [], None)
+        base = os.path.join(cwd, os.path.expanduser(cdir)) if cdir else cwd
+        head, args, i = None, [], 0
+        while i < len(toks):
+            t = toks[i]
+            r = REDIRECT.fullmatch(t)
+            if r:
+                target = r.group(1) or (toks[i + 1] if i + 1 < len(toks) else "")
+                i += 1 if r.group(1) else 2
+                if ">" in t and is_state_path(target, cwd):
+                    return True
+                continue
+            g = GLUED_REDIRECT.search(t) if ">" in t and not any(c.isspace() for c in t) else None
+            if g and is_state_path(g.group(1), cwd):
+                return True
+            if head is None:
+                head = os.path.basename(t)
+            else:
+                args.append(t)
+            i += 1
+        if head is None:
+            continue
+        if PR_APPROVE_BIN_RE.search(head):
+            return True
+        if head in PR_APPROVE_RUNNERS:
+            prev = ""
+            for a in args:
+                if PR_APPROVE_BIN_RE.search(a):
+                    return True
+                if prev == "-m" and re.fullmatch(r"(?:[\w.]+\.)?pr[-_]approve", a, re.I):
+                    return True
+                if prev in ("-c", "-e") and PR_APPROVE_TEXT_RE.search(a):
+                    return True
+                prev = a
+            if heredocs and head in LOG_INTERPRETERS and PR_APPROVE_TEXT_RE.search(heredocs):
+                return True
+        named = [n for n, a in enumerate(args) if is_state_path(a.split("=", 1)[-1], base)]
+        in_text = [n for n, a in enumerate(args) if n not in named
+                   and any(is_state_path(p, base) for p in re.findall(r"[^\s'\"(),;{}<>]+", a))]
+        if in_text and (head in LOG_INTERPRETERS or head in LOG_PROGRAMS):
+            return True
+        if not named:
+            continue
+        if head in LOG_READERS or (head == "gh" and not any(a in ("-O", "--output") or a.startswith("--output=")
+                                                            for a in args)):
+            continue
+        if head == "git" and sub in LOG_GIT_READERS:
+            continue
+        if head == "sed" and not any(re.match(r"-[a-zA-Z]*i", a) or a.startswith("--in-place") for a in args):
+            continue
+        if head in ("awk", "gawk") and "-i" not in args and "inplace" not in args:
+            continue
+        if head == "sort" and not any(a.startswith(("-o", "--output")) for a in args):
+            continue
+        last = max((n for n, a in enumerate(args) if not a.startswith("-")), default=-1)
+        if head in LOG_COPIERS and last not in named:
+            continue
+        return True
+    return False
+
+
 def check_edit(path, cwd=None):
     if not path:
         return None
@@ -647,6 +773,8 @@ def check_edit(path, cwd=None):
     if cwd and not os.path.isabs(path):
         path = os.path.join(cwd, path)
     absp = os.path.abspath(path)
+    if in_pr_steward_state(absp):
+        return decide("deny", PR_APPROVE_MSG)
     gitdir = os.path.dirname(absp)
     if (os.path.basename(absp) == "config" and os.path.isfile(os.path.join(gitdir, "HEAD"))
             and os.path.isdir(os.path.join(gitdir, "objects"))):
@@ -2112,6 +2240,12 @@ def check_bash(cmd, cwd, transcript_path=None):
         hit = False
     if hit:
         return decide("deny", CHANGES_LOG_MSG)
+    try:
+        approve_hit = pr_approve_bash(cmd, cwd)
+    except Exception:
+        approve_hit = False
+    if approve_hit:
+        return decide("deny", PR_APPROVE_MSG)
     body, heredocs = split_heredocs(cmd)
     if SECRET_REF.search(cmd) and secret_reach(body):
         return decide("deny", SECRET_MSG)
@@ -3629,13 +3763,14 @@ def maybe_warn_stale_config(p, copilot):
 
 
 def reset_caches():
-    global HOME, LIVE_EDIT_ROOTS, CAPPED_RUN_PATH, METRICS_DIR, DECISION_LOG
+    global HOME, LIVE_EDIT_ROOTS, CAPPED_RUN_PATH, METRICS_DIR, DECISION_LOG, PR_STEWARD_STATE_DIR
     global NEW_DOC_ROOT, TRIAGE_POLLS, TASK_COMPLETE_WAIT, FRESH_SESSION_TOKENS
     global T3_ENVIRONMENT_FILE, T3_PLACE_PATH, THREAD_WAIT_MAX_PER_THREAD, THREAD_WAIT_MAX_TOTAL, THREAD_WAIT_WINDOW_SEC
     REPO_INFO.clear()
     REPO_CFG.clear()
     REPO_STATE.clear()
     HOME = os.path.expanduser("~")
+    PR_STEWARD_STATE_DIR = os.path.join(HOME, ".local", "state", "pr-steward")
     LIVE_EDIT_ROOTS = tuple(os.path.join(HOME, d) + os.sep for d in
                             (".claude", ".codex", os.path.join(".copilot", "skills"), os.path.join(".copilot", "hooks"),
                              os.path.join(".gemini", "config"),
