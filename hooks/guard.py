@@ -683,6 +683,7 @@ def in_pr_steward_state(path, cwd=None):
 
 def _strip_pr_approve_wrappers(toks):
     wrapper_names = set(RUNNERS) | WRAPPERS | MORE_WRAPPERS | {"gtimeout", "arch", "xcrun"}
+    saw_xargs = False
     while toks:
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", toks[0]):
             toks = toks[1:]
@@ -690,6 +691,10 @@ def _strip_pr_approve_wrappers(toks):
         base = os.path.basename(toks[0])
         if base not in wrapper_names:
             break
+        if base == "command" and len(toks) > 1 and re.fullmatch(r"-[a-zA-Z]*[vV][a-zA-Z]*", toks[1]):
+            break
+        if base == "xargs":
+            saw_xargs = True
         toks = toks[1:]
         vopts = set(RUNNERS.get(base, ())) | set(VALUE_OPTS.get(base, ()))
         while toks and toks[0].startswith("-"):
@@ -714,7 +719,176 @@ def _strip_pr_approve_wrappers(toks):
         if base == "env":
             while toks and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", toks[0]):
                 toks = toks[1:]
-    return toks
+    return toks, saw_xargs
+
+
+PR_APPROVE_SEARCH_CMDS = frozenset({
+    "find", "fd", "fdfind", "rg", "ag", "ack", "locate", "mdfind", "which", "whereis", "type", "tree", "du", "command",
+})
+PR_APPROVE_PASSIVE_FILTERS = frozenset({
+    "head", "tail", "cat", "wc", "sort", "uniq", "grep", "egrep", "fgrep", "rg", "cut", "tr",
+    "less", "more", "bat", "batcat", "nl", "column",
+})
+PR_APPROVE_XARGS_PASSIVE = frozenset({
+    "wc", "head", "tail", "cat", "grep", "egrep", "fgrep", "rg", "ls", "stat", "file", "shasum", "md5",
+})
+PR_APPROVE_NAME_RE = re.compile(r"pr[-_]approve", re.I)
+PR_APPROVE_SEP_ATOM_RE = re.compile(r"\|\||\|&|&&|\||&|;|\(|\)")
+PR_APPROVE_SAFE_SED_EXPR_RE = re.compile(r"^(?:[0-9$,!\s]*[pqd]\s*)(?:;\s*[0-9$,!\s]*[pqd]\s*)*$")
+PR_APPROVE_GROUP_OPENERS = frozenset({"if", "while", "until", "for", "case", "select", "{"})
+PR_APPROVE_GROUP_CLOSERS = frozenset({"fi", "done", "esac", "}"})
+PR_APPROVE_GROUP_MIDS = frozenset({"then", "else", "elif", "do", "!"})
+
+
+def _safe_pr_approve_search(head, args):
+    if head == "find":
+        return not any(
+            a in ("-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf")
+            for a in args
+        )
+    if head in ("fd", "fdfind"):
+        for a in args:
+            if a == "--":
+                break
+            if a in ("--exec", "--exec-batch") or a.startswith(("--exec=", "--exec-batch=")):
+                return False
+            if a.startswith("-") and not a.startswith("--") and ("x" in a[1:] or "X" in a[1:]):
+                return False
+        return True
+    if head == "rg":
+        return not any(a == "--pre" or a.startswith("--pre=") for a in args)
+    if head == "command":
+        return bool(args) and bool(re.fullmatch(r"-[a-zA-Z]*[vV][a-zA-Z]*", args[0]))
+    return head in ("ag", "ack", "locate", "mdfind", "which", "whereis", "type", "tree", "du")
+
+
+def _is_safe_sed(args):
+    exprs = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            i += 1
+            if i < len(args) and not exprs:
+                exprs.append(args[i])
+                i += 1
+            if i < len(args):
+                return False
+            break
+        if a in ("-n", "--quiet", "--silent"):
+            i += 1
+            continue
+        if a in ("-e", "--expression") and i + 1 < len(args):
+            exprs.append(args[i + 1])
+            i += 2
+            continue
+        if a.startswith("--expression="):
+            exprs.append(a.split("=", 1)[1])
+            i += 1
+            continue
+        if a.startswith("-e") and len(a) > 2:
+            exprs.append(a[2:])
+            i += 1
+            continue
+        if a.startswith("-"):
+            return False
+        if not exprs:
+            exprs.append(a)
+            i += 1
+            continue
+        return False
+    if not exprs:
+        return False
+    return all(PR_APPROVE_SAFE_SED_EXPR_RE.fullmatch(e.strip()) for e in exprs)
+
+
+def _is_safe_xargs(args):
+    safe_val_flags = {"-n", "-L", "-P", "-s", "-d", "--max-args", "--max-lines", "--max-procs", "--max-chars", "--delimiter"}
+    safe_bool_flags = {"-0", "-r", "--null", "--no-run-if-empty", "-t", "--verbose"}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            i += 1
+            break
+        if not a.startswith("-"):
+            break
+        if a in safe_bool_flags:
+            i += 1
+            continue
+        if a in safe_val_flags and i + 1 < len(args):
+            i += 2
+            continue
+        if any(a.startswith(f + "=") for f in safe_val_flags if f.startswith("--")):
+            i += 1
+            continue
+        if re.fullmatch(r"-[nLPs]\d+", a):
+            i += 1
+            continue
+        return False
+    if i >= len(args):
+        return False
+    thead = os.path.basename(args[i])
+    targs = args[i + 1:]
+    if thead not in PR_APPROVE_XARGS_PASSIVE:
+        return False
+    if thead == "rg" and any(a == "--pre" or a.startswith("--pre=") for a in targs):
+        return False
+    return True
+
+
+def _is_safe_pipe_consumer(raw_toks):
+    if not raw_toks:
+        return False
+    for a in raw_toks:
+        if (REDIRECT.fullmatch(a) and ">" in a) or (">" in a and not any(c.isspace() for c in a) and GLUED_REDIRECT.search(a)):
+            return False
+    fhead = os.path.basename(raw_toks[0])
+    fargs = raw_toks[1:]
+    if fhead in PR_APPROVE_PASSIVE_FILTERS:
+        if fhead == "sort" and any(a.startswith(("-o", "--output")) for a in fargs):
+            return False
+        if fhead == "rg" and any(a == "--pre" or a.startswith("--pre=") for a in fargs):
+            return False
+        if fhead in ("less", "more") and any(
+            a.startswith("--") or any(ch in a for ch in ("+", "o", "O")) for a in fargs
+        ):
+            return False
+        if fhead in ("bat", "batcat") and any(
+            a in ("--pager", "--paging") or a.startswith(("--pager=", "--paging=")) for a in fargs
+        ):
+            return False
+        return True
+    if fhead == "sed":
+        return _is_safe_sed(fargs)
+    if fhead == "xargs":
+        return _is_safe_xargs(fargs)
+    return False
+
+
+def _pr_approve_segments(cmd):
+    text = cmd.replace("\\\n", " ").replace("`", " ; ")
+    text = re.sub(r"(\|\||\|&|&&|\|)[ \t]*\n\s*", r"\1 ", text)
+    lex = shlex.shlex(text.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        toks = list(lex)
+    except ValueError:
+        toks = re.findall(r"[;&|()]+|[^\s;&|()]+", text.replace("\n", " ; "))
+    out, cur, seps = [], [], []
+    for t in toks:
+        if t and set(t) <= set(";&|()"):
+            if cur:
+                out.append((seps, cur))
+                cur, seps = [], [t]
+            else:
+                seps.append(t)
+        else:
+            cur.append(t)
+    if cur or seps:
+        out.append((seps, cur))
+    return out
 
 
 def pr_approve_bash(cmd, cwd, depth=0):
@@ -724,8 +898,10 @@ def pr_approve_bash(cmd, cwd, depth=0):
         and "pr-approve" not in low
         and "pr-steward" not in low
         and "human_approval" not in low
-    ) or depth > 3:
+    ):
         return False
+    if depth > 3:
+        return True
 
     heredoc_bodies = []
 
@@ -738,6 +914,10 @@ def pr_approve_bash(cmd, cwd, depth=0):
     body = re.sub(r"[0-9]*[<>]&(?:[0-9]+-?|-)", " ", body)
     body = re.sub(r"&>|>\||>&", ">", body)
 
+    _, subst_inners = blank_substitutions(mask_single_quotes(body))
+    if any(PR_APPROVE_NAME_RE.search(sub) for sub in subst_inners):
+        return True
+
     def is_state_path(p, base):
         if not p or any(c.isspace() for c in p):
             return False
@@ -745,9 +925,78 @@ def pr_approve_bash(cmd, cwd, depth=0):
         full = os.path.join(base, os.path.expanduser(os.path.expandvars(expanded)))
         return any(in_pr_steward_state(c) for c in (glob.glob(full) if glob.has_magic(full) else [full]))
 
-    for toks in segments(body, depth):
+    group_has_search = [False]
+    pipe_carries_search = False
+    expect_pipe_consumer = False
+    for seps, raw_toks in _pr_approve_segments(body):
+        for sep in seps:
+            for atom in PR_APPROVE_SEP_ATOM_RE.findall(sep):
+                if atom == "(":
+                    if expect_pipe_consumer:
+                        return True
+                    group_has_search.append(False)
+                    pipe_carries_search = False
+                elif atom == ")":
+                    inner_had = group_has_search.pop() if len(group_has_search) > 1 else group_has_search[0]
+                    if inner_had:
+                        group_has_search[-1] = True
+                        pipe_carries_search = True
+                elif atom in ("|", "|&"):
+                    if pipe_carries_search:
+                        expect_pipe_consumer = True
+                else:
+                    pipe_carries_search = False
+                    expect_pipe_consumer = False
+
+        if not raw_toks:
+            continue
+        if expect_pipe_consumer:
+            if not _is_safe_pipe_consumer(raw_toks):
+                return True
+            expect_pipe_consumer = False
+            pipe_carries_search = True
+            group_has_search[-1] = True
+            continue
+
+        toks = list(raw_toks)
+        while toks and (toks[0] in PR_APPROVE_GROUP_OPENERS or toks[0] in PR_APPROVE_GROUP_MIDS):
+            if toks[0] in PR_APPROVE_GROUP_OPENERS:
+                group_has_search.append(False)
+            toks = toks[1:]
+        trailing_closes = 0
+        while toks and toks[0] in PR_APPROVE_GROUP_CLOSERS:
+            trailing_closes += 1
+            toks = toks[1:]
+        while toks and toks[-1] in PR_APPROVE_GROUP_CLOSERS:
+            trailing_closes += 1
+            toks = toks[:-1]
+
+        def _close_groups(n_closes):
+            nonlocal pipe_carries_search
+            for _ in range(n_closes):
+                inner_had = group_has_search.pop() if len(group_has_search) > 1 else group_has_search[0]
+                if inner_had:
+                    group_has_search[-1] = True
+                    pipe_carries_search = True
+
+        if not toks:
+            _close_groups(trailing_closes)
+            continue
+
+        if (
+            os.path.basename(toks[0]) == "command"
+            and len(toks) > 1
+            and re.fullmatch(r"-[a-zA-Z]*[vV][a-zA-Z]*", toks[1])
+        ):
+            if any(PR_APPROVE_NAME_RE.search(a) for a in toks[2:]):
+                group_has_search[-1] = True
+                pipe_carries_search = True
+            _close_groups(trailing_closes)
+            continue
+
         if toks[0] == "cd" and len(toks) > 1:
             cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(os.path.expandvars(toks[1]))))
+            _close_groups(trailing_closes)
             continue
         if PR_APPROVE_BIN_RE.search(os.path.basename(toks[0])):
             return True
@@ -756,8 +1005,9 @@ def pr_approve_bash(cmd, cwd, depth=0):
                 toks = shlex.split(toks[0]) + toks[1:]
             except ValueError:
                 toks = toks[0].split() + toks[1:]
-        toks = _strip_pr_approve_wrappers(toks)
+        toks, _ = _strip_pr_approve_wrappers(toks)
         if not toks:
+            _close_groups(trailing_closes)
             continue
         sub, _, cdir = strip_git(toks) if os.path.basename(toks[0]) == "git" else (None, [], None)
         base = os.path.join(cwd, os.path.expanduser(cdir)) if cdir else cwd
@@ -780,9 +1030,51 @@ def pr_approve_bash(cmd, cwd, depth=0):
                 args.append(t)
             i += 1
         if head is None:
+            _close_groups(trailing_closes)
             continue
         if PR_APPROVE_BIN_RE.search(head):
             return True
+        if head == "eval":
+            payload = " ".join(args)
+            if pr_approve_bash(payload, cwd, depth + 1):
+                return True
+            if PR_APPROVE_NAME_RE.search(payload):
+                group_has_search[-1] = True
+                pipe_carries_search = True
+            _close_groups(trailing_closes)
+            continue
+        if head in SHELLS:
+            j = 0
+            nested_checked = False
+            nested_mentions_name = False
+            while j < len(args):
+                a = args[j]
+                if PR_APPROVE_BIN_RE.search(a):
+                    return True
+                if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", a):
+                    nested_checked = True
+                    for payload in args[j + 1:]:
+                        if pr_approve_bash(payload, cwd, depth + 1):
+                            return True
+                        if PR_APPROVE_NAME_RE.search(payload):
+                            nested_mentions_name = True
+                    break
+                if a.startswith("-c") and len(a) > 2:
+                    payload = a[2:]
+                    nested_checked = True
+                    if pr_approve_bash(payload, cwd, depth + 1):
+                        return True
+                    if PR_APPROVE_NAME_RE.search(payload):
+                        nested_mentions_name = True
+                j += 1
+            if heredocs and PR_APPROVE_TEXT_RE.search(heredocs):
+                return True
+            if nested_checked:
+                if nested_mentions_name:
+                    group_has_search[-1] = True
+                    pipe_carries_search = True
+                _close_groups(trailing_closes)
+                continue
         is_interp = bool(PR_APPROVE_INTERPRETER_RE.fullmatch(head))
         if is_interp:
             prev = ""
@@ -798,7 +1090,21 @@ def pr_approve_bash(cmd, cwd, depth=0):
                 prev = a
             if heredocs and PR_APPROVE_TEXT_RE.search(heredocs):
                 return True
-        elif head not in LOG_READERS and head not in PR_APPROVE_SAFE_BIN_ARG_CMDS:
+        elif head in PR_APPROVE_SEARCH_CMDS:
+            if any(PR_APPROVE_NAME_RE.search(a) for a in args):
+                if not _safe_pr_approve_search(head, args):
+                    return True
+                group_has_search[-1] = True
+                pipe_carries_search = True
+        elif head == "git":
+            if any(PR_APPROVE_NAME_RE.search(a) for a in args):
+                group_has_search[-1] = True
+                pipe_carries_search = True
+        elif head in LOG_READERS:
+            if any(PR_APPROVE_BIN_RE.search(a) for a in args):
+                group_has_search[-1] = True
+                pipe_carries_search = True
+        elif head not in PR_APPROVE_SAFE_BIN_ARG_CMDS:
             if any(PR_APPROVE_BIN_RE.search(a) for a in args):
                 return True
         named = [n for n, a in enumerate(args) if is_state_path(a.split("=", 1)[-1], base)]
@@ -807,20 +1113,27 @@ def pr_approve_bash(cmd, cwd, depth=0):
         if in_text and (is_interp or head in LOG_INTERPRETERS or head in LOG_PROGRAMS):
             return True
         if not named:
+            _close_groups(trailing_closes)
             continue
         if head in LOG_READERS or (head == "gh" and not any(a in ("-O", "--output") or a.startswith("--output=")
                                                             for a in args)):
+            _close_groups(trailing_closes)
             continue
         if head == "git" and sub in LOG_GIT_READERS:
+            _close_groups(trailing_closes)
             continue
         if head == "sed" and not any(re.match(r"-[a-zA-Z]*i", a) or a.startswith("--in-place") for a in args):
+            _close_groups(trailing_closes)
             continue
         if head in ("awk", "gawk") and "-i" not in args and "inplace" not in args:
+            _close_groups(trailing_closes)
             continue
         if head == "sort" and not any(a.startswith(("-o", "--output")) for a in args):
+            _close_groups(trailing_closes)
             continue
         last = max((n for n, a in enumerate(args) if not a.startswith("-")), default=-1)
         if head in LOG_COPIERS and last not in named:
+            _close_groups(trailing_closes)
             continue
         return True
     return False
@@ -2195,6 +2508,21 @@ def evaluate_proof_pilot(repo_name, title, body, changed_files):
     }
 
 
+def _write_proof_pilot_row(repo_name, title, body, cwd, base_ref):
+    changed_files = pr_changed_files(cwd, base_ref)
+    row = evaluate_proof_pilot(repo_name, title, body, changed_files)
+    log_path = os.environ.get("GUARD_PROOF_PILOT_LOG") or os.path.join(
+        os.path.expanduser("~"), ".claude", "agent-metrics", "history", "proof-pilot.jsonl"
+    )
+    common = repo_info(cwd)[2] if cwd else None
+    if common and not os.environ.get("GUARD_PROOF_PILOT_LOG") and in_temp_dir(common) and not in_temp_dir(log_path):
+        return None
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, sort_keys=True) + "\n")
+    return None
+
+
 def log_proof_pilot(toks, rest, cwd, heredocs, base_ref):
     if not PROOF_PILOT_REPOS:
         return None
@@ -2226,18 +2554,21 @@ def log_proof_pilot(toks, rest, cwd, heredocs, base_ref):
     text = "\n".join(parts)
     if not text.strip():
         return None
-    changed_files = pr_changed_files(cwd, base_ref)
-    row = evaluate_proof_pilot(repo_name, pr_create_title(rest), text, changed_files)
-    log_path = os.environ.get("GUARD_PROOF_PILOT_LOG") or os.path.join(
-        os.path.expanduser("~"), ".claude", "agent-metrics", "history", "proof-pilot.jsonl"
-    )
-    common = repo_info(cwd)[2] if cwd else None
-    if common and not os.environ.get("GUARD_PROOF_PILOT_LOG") and in_temp_dir(common) and not in_temp_dir(log_path):
+    return _write_proof_pilot_row(repo_name, pr_create_title(rest), text, cwd, base_ref)
+
+
+def log_proof_pilot_mcp(ti, cwd):
+    if not PROOF_PILOT_REPOS or not isinstance(ti, dict):
         return None
-    os.makedirs(os.path.dirname(log_path), exist_ok=True)
-    with open(log_path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, sort_keys=True) + "\n")
-    return None
+    where = ti.get("cwd") or cwd
+    flagged = ti.get("repo") or ti.get("repository") or ""
+    repo_name = _repo_short_name(flagged) if flagged else resolve_pr_repo_name([], where)
+    if repo_name not in PROOF_PILOT_REPOS:
+        return None
+    title = ti.get("title") if isinstance(ti.get("title"), str) else ""
+    body = ti.get("body") if isinstance(ti.get("body"), str) else ""
+    base_ref = ti.get("base") or ti.get("baseBranch") or None
+    return _write_proof_pilot_row(repo_name, title, body, where, base_ref)
 
 
 PATH_VAR_REF = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
@@ -4118,6 +4449,11 @@ def main(argv=None):
                  or check_thread_wait_poll(p))
             if not r and tool == "mcp__t3-code__pull_request_create":
                 r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
+                if not r:
+                    try:
+                        log_proof_pilot_mcp(ti, where)
+                    except Exception:
+                        pass
             if not r:
                 r = check_long_job(p)
                 if r and "permissionDecision" not in r["hookSpecificOutput"]:
@@ -4126,6 +4462,11 @@ def main(argv=None):
             r = check_task_complete(p)
         elif tool == "pull_request_create":
             r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
+            if not r:
+                try:
+                    log_proof_pilot_mcp(ti, where)
+                except Exception:
+                    pass
         else:
             r = None
         if not r:

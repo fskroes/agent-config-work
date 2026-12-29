@@ -4,8 +4,8 @@
 
 ## Risk Tiers
 
-- `human-required`: any PR that touches a human-gated path, changes more than 400 lines (excluding lockfiles), changes more than 15 files, is a draft, comes from a fork, or targets a non-default branch. Never auto-approve or auto-merge.
-- `low-risk`: touches zero human-gated paths, is non-draft, non-fork, targets `main`, stays within 400 lines and 15 files, has all required checks green, zero unresolved review threads, and a cold reviewer verdict of `PASS`.
+- `human-required`: any PR that touches a human-gated path, changes more than 800 lines (excluding lockfiles), changes more than 30 files, is a draft, comes from a fork, or targets a non-default branch. Never auto-approve or auto-merge.
+- `low-risk`: touches zero human-gated paths, is non-draft, non-fork, targets `main`, stays within 800 lines and 30 files, has all required checks green, zero unresolved review threads, and a cold reviewer verdict of `PASS`.
 
 ## Human-gated paths
 

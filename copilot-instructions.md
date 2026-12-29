@@ -6,7 +6,7 @@
 
 Search before building, test before shipping, ship the finished change. Do not ask permission for reversible steps (`turn_end.py`). Do not create Markdown files unless asked (`guard.py` `new-doc`).
 
-Stop only for: prompt stop point (default: PR open), destructive action, production change, scope change, or ambiguity (STOP, state ambiguity in one sentence, 2-3 options, ask Fernando). Try CLI/API first. On questions/"don't implement yet", your assessment is the whole deliverable; edit nothing.
+Stop only for: prompt stop point (default: PR open), destructive/production/scope changes, or ambiguity (STOP, state ambiguity in one sentence, 2-3 options, ask Fernando). Try CLI/API first. On questions/"don't implement yet", your assessment is the whole deliverable; edit nothing.
 
 ## Scope and sizing
 
@@ -33,7 +33,7 @@ Do not work in the shared checkout or push to `main` (`shared-checkout`, `branch
 
 - Read `docs/{PRODUCT,DESIGN,SECURITY}.md` when present before editing.
 - **Scope**: only asked work; file nearby issues via `python3 ~/.claude/scripts/followup.py file` (`file:line`, problem, fix; group cleanups with `--count N`; exit 3: PR body). Add no new code comments or docstrings (`repo_check.py` `comment`). Code overrides stale docs.
-- **Tests and outcomes**: ship tests with every behavior change (`repo_check.py`). Prefer code/lint/hook over prose. Deterministic work belongs in a tested script. Run heavy commands via `python3 ~/.claude/scripts/capped_run.py -- <cmd>` (`unbounded-test`). Decode base64 to a file instead of printing it (`base64`). Check runnable examples via `/verify-examples`. Name the measurable outcome a feature moves (traced).
+- **Tests and outcomes**: ship tests with every behavior change (`repo_check.py`). Deterministic work belongs in a tested script. Run heavy commands via `python3 ~/.claude/scripts/capped_run.py -- <cmd>` (`unbounded-test`). Decode base64 to a file instead of printing it (`base64`). Check runnable examples via `/verify-examples`. Name the measurable outcome a feature moves (traced).
 - **LLM and architecture**: app LLMs use local Claude Code (`services/llm/`), not hosted LLM APIs (`repo_check.py` `llm-api`). Pick simplest vanilla tech. Build independent services with typed boundary contracts (`repo_check.py` `cross-import`).
 
 
@@ -43,7 +43,7 @@ Do not work in the shared checkout or push to `main` (`shared-checkout`, `branch
 - Confirm before destructive ops (`destructive`, `empty-var-path`) and before touching production (`production-confirm`).
 - Direct, concrete, no preamble, short sentences; cite `file:line`. No em dash (`repo_check.py`).
 - End with one status: `DONE`, `DONE_WITH_CONCERNS`, or `(BLOCKED / NEEDS_CONTEXT / STOPPED)`:
-- **STOPPED**: Not done, because evidence showed it is not worth doing. Name the evidence and the decision row (file and ts) that holds Fernando's answer.
+- **STOPPED**: Evidence showed it is not worth doing; cite evidence and decision row (file, ts).
 
 ## This machine: work laptop, GitHub Copilot CLI only
 

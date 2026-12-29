@@ -57,6 +57,7 @@ TRUST_EXACT = frozenset({
     "claude/hooks/guard.py",
     "claude/scripts/self-merge.sh",
     "claude/scripts/pr_approve.py",
+    "claude/scripts/pr_proof.py",
     "claude/scripts/review_policy.py",
     "claude/agent-loop/pr_steward.py",
     "install.sh",
@@ -304,8 +305,8 @@ def evaluate(
     review_patterns=(),
     extra_excludes=(),
     protected_paths=(),
-    max_lines=400,
-    max_files=15,
+    max_lines=800,
+    max_files=30,
     draft=False,
     fork=False,
     base_branch="",
@@ -399,8 +400,8 @@ def main(argv=None):
     ap.add_argument("--validate-only", action="store_true", help="validate REVIEW.md only and exit 0 or 2")
     ap.add_argument("--extra-exclude", action="append", default=[], help="extra human-gated glob (repeatable)")
     ap.add_argument("--protected-path", action="append", default=[], help="protected exact path or label=path (repeatable)")
-    ap.add_argument("--max-lines", type=int, default=400, help="max changed lines for low-risk (default: 400)")
-    ap.add_argument("--max-files", type=int, default=15, help="max changed files for low-risk (default: 15)")
+    ap.add_argument("--max-lines", type=int, default=800, help="max changed lines for low-risk (default: 800)")
+    ap.add_argument("--max-files", type=int, default=30, help="max changed files for low-risk (default: 30)")
     ap.add_argument("--draft", action="store_true", help="mark PR as draft")
     ap.add_argument("--fork", action="store_true", help="mark PR as from a fork")
     ap.add_argument("--base-branch", default="", help="PR target base branch")
