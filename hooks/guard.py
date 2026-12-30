@@ -2156,17 +2156,21 @@ PR_FLAGS = {"--title": "title", "--body": "body", "--body-file": "file", "-t": "
 PR_BODY_MSG = ("pr-body: this gh pr create is missing: {missing}. A PR states a title, what changed, how it was "
                "tested and the outcome (the metric or the behavior) it moves. {how}Pass the text with --body or "
                "--body-file. --fill copies the commit messages and states neither the test nor the outcome.")
+PR_PROOF_MSG = ("pr-proof: this PR is missing required verification proof ({missing}). Include Base/Before fail "
+                "+ Head/After pass output, the exact runnable command, and durable before/after image or video "
+                "media when UI files change (or mark refactor/docs-only exempt).")
+PROOF_ENFORCE_PERSONAL = False
 PROOF_PILOT_REPOS = frozenset()
 PROOF_BASE_RE = re.compile(
-    r"(?:\bbase\b[^\n]{0,80}(?:fail\w*|red|error|broke\w*|reproduc\w*|exempt|not-run|[0-9a-f]{7,40})"
-    r"|\bbefore\b[^\n]{0,80}(?:fail\w*|red|error|broke\w*|reproduc\w*|[0-9a-f]{7,40})"
-    r"|(?:fail\w*|reproduc\w*)[^\n]{0,60}\b(?:base|main|before)\b)",
+    r"(?:\bbase\b[^\n]{0,80}(?:fail\w*|red|error|broke\w*|reproduc\w*|absent|missing|wrong\w*|bug\w*|crash\w*|clip\w*|denied|rejected|mismatch\w*|non-?zero|exit(?:ed)?\s+[1-9]\d*)"
+    r"|\bbefore\b[^\n]{0,80}(?:fail\w*|red|error|broke\w*|reproduc\w*|absent|missing|wrong\w*|bug\w*|crash\w*|clip\w*|denied|rejected|mismatch\w*|non-?zero|exit(?:ed)?\s+[1-9]\d*)"
+    r"|(?:fail\w*|reproduc\w*|error|broke\w*|denied|rejected)[^\n]{0,60}\b(?:base|main|before)\b)",
     re.I,
 )
 PROOF_HEAD_RE = re.compile(
-    r"(?:\bhead\b[^\n]{0,80}(?:pass\w*|green|ok|exit(?:ed)?\s+0|[0-9a-f]{7,40})"
-    r"|\bafter\b[^\n]{0,80}(?:pass\w*|green|ok|exit(?:ed)?\s+0|[0-9a-f]{7,40})"
-    r"|(?:pass\w*|green|exit(?:ed)?\s+0)[^\n]{0,60}\b(?:head|after|branch)\b)",
+    r"(?:\bhead\b[^\n]{0,80}\b(?:pass\w*|green|ok|exit(?:ed)?\s+0)\b"
+    r"|\bafter\b[^\n]{0,80}\b(?:pass\w*|green|ok|exit(?:ed)?\s+0)\b"
+    r"|\b(?:pass\w*|green|exit(?:ed)?\s+0)\b[^\n]{0,60}\b(?:head|after|branch)\b)",
     re.I,
 )
 PROOF_CMD_RUNNERS = (
@@ -2182,11 +2186,12 @@ PROOF_CMD_RE = re.compile(
 )
 PROOF_MEDIA_RE = re.compile(
     r"(?:!\[[^\]]*\]\([^\s)]+\)"
-    r"|<(?:img|video)\b[^>]+src\s*="
+    r"|<(?:img|video)\b[^>]+src\s*=\s*(?:\"[^\"]+\"|'[^']+'|[^\s>]+)"
     r"|https?://(?:github\.com/user-attachments/assets/|user-images\.githubusercontent\.com/)\S+"
-    r"|(?:https?://|~?/)\S+\.(?:png|jpe?g|gif|webp|mp4|mov|webm)(?:[?#]\S*)?(?:\s|$|[`)\]]))",
+    r"|(?:https?://|file://|~?/)\S+\.(?:png|jpe?g|gif|webp|mp4|mov|webm)(?:[?#]\S*)?(?:\s|$|[`)\]]))",
     re.I,
 )
+PROOF_MEDIA_EXT_RE = re.compile(r"\.(?:png|jpe?g|gif|webp|mp4|mov|webm)(?:[?#].*)?$", re.I)
 PROOF_EXEMPT_RE = re.compile(
     r"\b(?:exempt(?:\s*[:(]\s*|\s+)(refactor|docs)|(?:proof[- ]?exempt)\s*:\s*(refactor|docs))\b",
     re.I,
@@ -2466,21 +2471,75 @@ def pr_changed_files(cwd, base_ref):
     return []
 
 
-def evaluate_proof_pilot(repo_name, title, body, changed_files):
+def _is_tmp_media_path(path):
+    expanded = os.path.expanduser(path)
+    norm = os.path.normpath(expanded)
+    real = os.path.realpath(norm)
+    tmp_roots = ["/tmp", "/private/tmp"]
+    env_tmp = os.environ.get("TMPDIR")
+    if env_tmp:
+        tmp_roots.extend([os.path.normpath(env_tmp), os.path.realpath(env_tmp)])
+    for cand in (norm, real):
+        for root in tmp_roots:
+            r = root.rstrip("/")
+            if cand == r or cand.startswith(r + "/"):
+                return True
+    return False
+
+
+def _has_durable_media(body):
+    for m in PROOF_MEDIA_RE.finditer(body or ""):
+        raw = m.group(0).strip()
+        target = raw
+        if raw.startswith("!["):
+            lp = raw.find("](")
+            if lp != -1:
+                target = raw[lp + 2:].rstrip(")")
+        elif raw.startswith("<"):
+            ms = re.search(r'src\s*=\s*(?:"([^"]+)"|\'([^\']+)\'|([^\s>]+))', raw, re.I)
+            if not ms:
+                continue
+            target = ms.group(1) or ms.group(2) or ms.group(3) or ""
+        target = target.strip().rstrip("`)]>,.")
+        if not target:
+            continue
+        low = target.lower()
+        if low.startswith(("http://", "https://")):
+            if re.match(r"^https?://[^/\s]+/\S+$", target, re.I):
+                return True
+            continue
+        if low.startswith("file://"):
+            target = target[7:]
+            if target.lower().startswith("localhost/"):
+                target = target[9:]
+        expanded = os.path.expanduser(target)
+        if not os.path.isabs(expanded):
+            continue
+        if not PROOF_MEDIA_EXT_RE.search(expanded):
+            continue
+        if _is_tmp_media_path(expanded):
+            continue
+        return True
+    return False
+
+
+def evaluate_proof_pilot(repo_name, title, body, changed_files, mode="enforce"):
     ui_touched = any(PROOF_UI_PATH_RE.search(p) and not PROOF_TEST_PATH_RE.search(p) for p in changed_files)
+    docs_only = bool(changed_files) and all(PROOF_DOC_PATH_RE.search(p) for p in changed_files)
     m_exempt = PROOF_EXEMPT_RE.search(body or "")
-    if m_exempt:
-        exempt_reason = (m_exempt.group(1) or m_exempt.group(2)).lower()
-    elif changed_files and all(PROOF_DOC_PATH_RE.search(p) for p in changed_files):
+    explicit_exempt = (m_exempt.group(1) or m_exempt.group(2)).lower() if m_exempt else None
+    if docs_only:
         exempt_reason = "docs"
-    elif PROOF_REFACTOR_TITLE_RE.match(title or "") or PROOF_REFACTOR_BODY_RE.search(body or ""):
+    elif explicit_exempt == "refactor" or PROOF_REFACTOR_TITLE_RE.match(title or "") or PROOF_REFACTOR_BODY_RE.search(body or ""):
         exempt_reason = "refactor"
+    elif explicit_exempt == "docs" and not changed_files:
+        exempt_reason = "docs"
     else:
         exempt_reason = None
 
     has_base_head_proof = bool(PROOF_BASE_RE.search(body or "") and PROOF_HEAD_RE.search(body or ""))
     has_command = bool(PROOF_CMD_RE.search(body or ""))
-    has_ui_media = bool(PROOF_MEDIA_RE.search(body or ""))
+    has_ui_media = _has_durable_media(body)
     if exempt_reason:
         missing = []
         status = "exempt"
@@ -2492,11 +2551,11 @@ def evaluate_proof_pilot(repo_name, title, body, changed_files):
             missing.append("command")
         if ui_touched and not has_ui_media:
             missing.append("ui_media")
-        status = "pass" if not missing else "gap"
+        status = "pass" if not missing else ("blocked" if mode == "enforce" else "gap")
     return {
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "repo": repo_name,
-        "mode": "report-only",
+        "mode": mode,
         "status": status,
         "exempt_reason": exempt_reason,
         "has_base_head_proof": has_base_head_proof,
@@ -2508,30 +2567,59 @@ def evaluate_proof_pilot(repo_name, title, body, changed_files):
     }
 
 
-def _write_proof_pilot_row(repo_name, title, body, cwd, base_ref):
-    changed_files = pr_changed_files(cwd, base_ref)
-    row = evaluate_proof_pilot(repo_name, title, body, changed_files)
+def _append_proof_log(row, cwd):
     log_path = os.environ.get("GUARD_PROOF_PILOT_LOG") or os.path.join(
         os.path.expanduser("~"), ".claude", "agent-metrics", "history", "proof-pilot.jsonl"
     )
     common = repo_info(cwd)[2] if cwd else None
     if common and not os.environ.get("GUARD_PROOF_PILOT_LOG") and in_temp_dir(common) and not in_temp_dir(log_path):
+        return
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def _write_proof_pilot_row(repo_name, title, body, cwd, base_ref, draft=False):
+    changed_files = pr_changed_files(cwd, base_ref)
+    if not changed_files:
         return None
-    os.makedirs(os.path.dirname(log_path), exist_ok=True)
-    with open(log_path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, sort_keys=True) + "\n")
+    if draft:
+        row = {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "repo": repo_name,
+            "mode": "enforce" if PROOF_ENFORCE_PERSONAL else "report-only",
+            "status": "draft-skip",
+            "exempt_reason": None,
+            "has_base_head_proof": False,
+            "has_command": False,
+            "ui_touched": any(PROOF_UI_PATH_RE.search(p) and not PROOF_TEST_PATH_RE.search(p) for p in changed_files),
+            "has_ui_media": False,
+            "missing": [],
+            "changed_files_count": len(changed_files),
+        }
+        _append_proof_log(row, cwd)
+        return None
+    mode = "enforce" if PROOF_ENFORCE_PERSONAL else "report-only"
+    row = evaluate_proof_pilot(repo_name, title, body, changed_files, mode=mode)
+    _append_proof_log(row, cwd)
+    if mode == "enforce" and row["status"] == "blocked":
+        return decide("deny", PR_PROOF_MSG.format(missing=", ".join(row["missing"])))
     return None
 
 
 def log_proof_pilot(toks, rest, cwd, heredocs, base_ref):
-    if not PROOF_PILOT_REPOS:
+    if not PROOF_ENFORCE_PERSONAL and not PROOF_PILOT_REPOS:
         return None
     _, bodies, files, flags = pr_create_parts(rest)
     if flags & {"--web", "-w", "--help", "-h"}:
         return None
     repo_name = resolve_pr_repo_name(toks, cwd)
-    if repo_name not in PROOF_PILOT_REPOS:
+    if not PROOF_ENFORCE_PERSONAL and repo_name not in PROOF_PILOT_REPOS:
         return None
+    draft = bool(flags & {"--draft", "-d"})
     parts, unread = [], False
     for v in bodies:
         if re.fullmatch(r"\s*(?:\$\([\s\S]*\)|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)\s*", v):
@@ -2554,21 +2642,22 @@ def log_proof_pilot(toks, rest, cwd, heredocs, base_ref):
     text = "\n".join(parts)
     if not text.strip():
         return None
-    return _write_proof_pilot_row(repo_name, pr_create_title(rest), text, cwd, base_ref)
+    return _write_proof_pilot_row(repo_name, pr_create_title(rest), text, cwd, base_ref, draft=draft)
 
 
 def log_proof_pilot_mcp(ti, cwd):
-    if not PROOF_PILOT_REPOS or not isinstance(ti, dict):
+    if (not PROOF_ENFORCE_PERSONAL and not PROOF_PILOT_REPOS) or not isinstance(ti, dict):
         return None
     where = ti.get("cwd") or cwd
     flagged = ti.get("repo") or ti.get("repository") or ""
     repo_name = _repo_short_name(flagged) if flagged else resolve_pr_repo_name([], where)
-    if repo_name not in PROOF_PILOT_REPOS:
+    if not PROOF_ENFORCE_PERSONAL and repo_name not in PROOF_PILOT_REPOS:
         return None
     title = ti.get("title") if isinstance(ti.get("title"), str) else ""
     body = ti.get("body") if isinstance(ti.get("body"), str) else ""
     base_ref = ti.get("base") or ti.get("baseBranch") or None
-    return _write_proof_pilot_row(repo_name, title, body, where, base_ref)
+    draft = ti.get("draft") is True
+    return _write_proof_pilot_row(repo_name, title, body, where, base_ref, draft=draft)
 
 
 PATH_VAR_REF = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
@@ -2989,10 +3078,9 @@ def check_bash(cmd, cwd, transcript_path=None):
                     r = None
                 if r:
                     return r
-                try:
-                    log_proof_pilot(toks, rest_pr, cwd, heredocs, base_ref)
-                except Exception:
-                    pass
+                r = log_proof_pilot(toks, rest_pr, cwd, heredocs, base_ref)
+                if r:
+                    return r
             if sub == "config":
                 key = config_write_key(rest)
                 if key and SELF_MERGE_KEYS.fullmatch(key):
@@ -4450,10 +4538,7 @@ def main(argv=None):
             if not r and tool == "mcp__t3-code__pull_request_create":
                 r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
                 if not r:
-                    try:
-                        log_proof_pilot_mcp(ti, where)
-                    except Exception:
-                        pass
+                    r = log_proof_pilot_mcp(ti, where)
             if not r:
                 r = check_long_job(p)
                 if r and "permissionDecision" not in r["hookSpecificOutput"]:
@@ -4463,10 +4548,7 @@ def main(argv=None):
         elif tool == "pull_request_create":
             r = check_stacked_pr(ti.get("base") or ti.get("baseBranch") or "", where)
             if not r:
-                try:
-                    log_proof_pilot_mcp(ti, where)
-                except Exception:
-                    pass
+                r = log_proof_pilot_mcp(ti, where)
         else:
             r = None
         if not r:
