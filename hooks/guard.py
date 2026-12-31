@@ -114,6 +114,10 @@ Rules (each one names the CLAUDE.md section it enforces):
   pr-approve        Bash invoking pr_approve.py / pr-approve.py or modifying ~/.local/state/pr-steward/,
                     or Edit/Write in ~/.local/state/pr-steward/: only Fernando records human_approval
                                                                               ("Branching")
+  uv-workspace-sync Bash running `uv sync` without `--all-packages`, `--package`, or `--inexact` in a
+                    uv virtual workspace root (`[tool.uv.workspace]` with `package = false` or empty
+                    root dependencies): plain `uv sync` uninstalls every workspace member from `.venv`
+                                                                              ("Safety")
 """
 import ast, base64, glob, json, os, posixpath, re, shlex, subprocess, sys, time, urllib.parse
 
@@ -3225,6 +3229,341 @@ def check_symlink_node_modules(toks, cwd, env_vars, unlinked):
     return None
 
 
+UV_WORK_DIR_FLAGS = ("--directory",)
+UV_PROJECT_FLAG = "--project"
+UV_GLOBAL_VALUE_FLAGS = frozenset({
+    "--cache-dir", "--config-file", "--color", "--default-index", "--index",
+    "--index-url", "--extra-index-url", "--find-links", "-f", "--keyring-provider",
+    "--python-preference", "--python-fetch", "--allow-insecure-host",
+})
+UV_SYNC_SAFE_FLAGS = frozenset({
+    "--all-packages", "--inexact", "--check", "--dry-run",
+    "--help", "-h", "--version", "-V",
+})
+UV_WORKSPACE_SYNC_MSG = (
+    "uv-workspace-sync: {base} is a uv virtual workspace root ([tool.uv.workspace]). "
+    "Running `uv sync` without `--all-packages` uninstalls every workspace member from `.venv`. "
+    "Use `uv sync --all-packages` (or `--package <name>` / `--inexact`)."
+)
+
+
+def parse_toml_sections_fallback(text):
+    sections = {}
+    cur = ""
+    pending_key = None
+    pending_val = []
+    for raw in text.splitlines():
+        line = re.sub(r"#.*$", "", raw).strip()
+        if not line:
+            continue
+        if pending_key is not None:
+            pending_val.append(line)
+            joined = " ".join(pending_val)
+            if joined.count("[") <= joined.count("]"):
+                sections.setdefault(cur, {})[pending_key] = joined
+                pending_key, pending_val = None, []
+            continue
+        sec = re.fullmatch(r"\[([^\[\]]+)\]", line)
+        if sec:
+            cur = sec.group(1).strip()
+            sections.setdefault(cur, {})
+            continue
+        kv = re.match(r"([A-Za-z0-9_-]+)\s*=\s*(.+)", line)
+        if kv:
+            k, v = kv.group(1), kv.group(2).strip()
+            if v.startswith("[") and v.count("[") > v.count("]"):
+                pending_key, pending_val = k, [v]
+            else:
+                sections.setdefault(cur, {})[k] = v
+    return sections
+
+
+def nearest_pyproject_dir(start_dir):
+    cur = os.path.normpath(start_dir)
+    while True:
+        if os.path.isfile(os.path.join(cur, "pyproject.toml")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def is_uv_virtual_workspace(base_dir):
+    pyproject = os.path.join(base_dir, "pyproject.toml")
+    if not os.path.isfile(pyproject):
+        return False
+    try:
+        with open(pyproject, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return False
+    if "[tool.uv.workspace]" not in text:
+        return False
+    try:
+        import tomllib
+        data = tomllib.loads(text)
+    except Exception:
+        sections = parse_toml_sections_fallback(text)
+        ws_sec = sections.get("tool.uv.workspace")
+        if not isinstance(ws_sec, dict):
+            return False
+        members_val = ws_sec.get("members", "")
+        if not re.search(r"""["']""", members_val):
+            return False
+        uv_sec = sections.get("tool.uv", {})
+        if re.fullmatch(r"false", uv_sec.get("package", "").strip()):
+            return True
+        proj_sec = sections.get("project")
+        if not isinstance(proj_sec, dict):
+            return True
+        deps_val = proj_sec.get("dependencies", "")
+        return not re.search(r"""["']""", deps_val)
+    tool = data.get("tool")
+    uv_cfg = tool.get("uv") if isinstance(tool, dict) else None
+    ws = uv_cfg.get("workspace") if isinstance(uv_cfg, dict) else None
+    if not isinstance(ws, dict) or not ws.get("members"):
+        return False
+    proj = data.get("project") if isinstance(data.get("project"), dict) else {}
+    deps = proj.get("dependencies") if isinstance(proj.get("dependencies"), list) else []
+    return uv_cfg.get("package") is False or not deps
+
+
+def iter_scoped_segments(cmd):
+    cmd = cmd.replace("\\\n", " ").replace("`", " ; ")
+    lex = shlex.shlex(cmd.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        toks = list(lex)
+    except ValueError:
+        toks = re.findall(r"[;&|()]+|[^\s;&|()]+", cmd.replace("\n", " ; "))
+    out, cur, pre_parens = [], [], []
+    for t in toks + [None]:
+        if t is None or (t and set(t) <= set(";&|()")):
+            if cur:
+                out.append(("".join(pre_parens), cur))
+                cur, pre_parens = [], []
+            if t:
+                for ch in t:
+                    if ch in "()":
+                        pre_parens.append(ch)
+        else:
+            cur.append(t)
+    return out
+
+
+def strip_uv_prefixes(raw_toks):
+    toks = list(raw_toks)
+    inline_env = {}
+    env_cwd = None
+    clear_env = False
+    wrapper_set = WRAPPERS | MORE_WRAPPERS | set(RUNNERS)
+    while toks:
+        if capped(toks) and "--" in toks:
+            toks = toks[toks.index("--") + 1:]
+            continue
+        t0 = toks[0]
+        m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", t0, re.S)
+        if m:
+            if m.group(1) in ("UV_PROJECT", "UV_WORKING_DIR"):
+                inline_env[m.group(1)] = m.group(2)
+            toks = toks[1:]
+            continue
+        head = os.path.basename(t0)
+        if head not in wrapper_set:
+            break
+        toks = toks[1:]
+        if head == "env":
+            vopts = set(RUNNERS.get("env", ())) | set(VALUE_OPTS.get("env", ()))
+            while toks and toks[0].startswith("-"):
+                flag = toks[0]
+                if flag == "--":
+                    toks = toks[1:]
+                    break
+                if flag in ("-i", "--ignore-environment"):
+                    clear_env = True
+                    inline_env.clear()
+                    toks = toks[1:]
+                    continue
+                if flag in ("-u", "--unset") and len(toks) > 1:
+                    if toks[1] in ("UV_PROJECT", "UV_WORKING_DIR"):
+                        inline_env[toks[1]] = None
+                    toks = toks[2:]
+                    continue
+                if flag.startswith("--unset="):
+                    uname = flag.split("=", 1)[1]
+                    if uname in ("UV_PROJECT", "UV_WORKING_DIR"):
+                        inline_env[uname] = None
+                    toks = toks[1:]
+                    continue
+                if flag in ("-C", "--chdir") and len(toks) > 1:
+                    env_cwd = toks[1]
+                    toks = toks[2:]
+                    continue
+                if flag.startswith("--chdir="):
+                    env_cwd = flag.split("=", 1)[1]
+                    toks = toks[1:]
+                    continue
+                toks = toks[2:] if flag in vopts and len(toks) > 1 else toks[1:]
+            continue
+        vopts = set(RUNNERS.get(head, ())) | set(VALUE_OPTS.get(head, ()))
+        while toks and toks[0].startswith("-"):
+            if toks[0] == "--":
+                toks = toks[1:]
+                break
+            toks = toks[2:] if toks[0] in vopts and len(toks) > 1 else toks[1:]
+        if head in ("timeout", "gtimeout") and toks:
+            toks = toks[1:]
+    return toks, inline_env, env_cwd, clear_env
+
+
+def extract_nested_shell_script(toks):
+    if not toks:
+        return None
+    head = os.path.basename(toks[0])
+    if head == "eval" and len(toks) > 1:
+        return " ".join(toks[1:])
+    if head in SHELLS:
+        for i, t in enumerate(toks[1:], 1):
+            if re.fullmatch(r"-[a-z]*c[a-z]*", t) and i + 1 < len(toks):
+                return toks[i + 1]
+    return None
+
+
+def uv_sync_targets(toks):
+    if not toks or os.path.basename(toks[0]) != "uv":
+        return None, None, False
+    args = toks[1:]
+    work_dir, proj_dir, sub, i = None, None, None, 0
+    while i < len(args):
+        a = args[i]
+        if (
+            a in UV_SYNC_SAFE_FLAGS
+            or a in ("--package", "--script")
+            or a.startswith("--package=")
+            or a.startswith("--script=")
+        ):
+            if sub == "sync" or a in ("--help", "-h", "--version", "-V"):
+                return None, None, False
+        matched_dir = False
+        for df in UV_WORK_DIR_FLAGS:
+            if a == df and i + 1 < len(args):
+                work_dir = args[i + 1]
+                i += 2
+                matched_dir = True
+                break
+            if a.startswith(df + "="):
+                work_dir = a.split("=", 1)[1]
+                i += 1
+                matched_dir = True
+                break
+        if matched_dir:
+            continue
+        if a == UV_PROJECT_FLAG and i + 1 < len(args):
+            proj_dir = args[i + 1]
+            i += 2
+            continue
+        if a.startswith(UV_PROJECT_FLAG + "="):
+            proj_dir = a.split("=", 1)[1]
+            i += 1
+            continue
+        if sub is None:
+            if a in UV_GLOBAL_VALUE_FLAGS and i + 1 < len(args):
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            sub = a
+            if sub != "sync":
+                return None, None, False
+            i += 1
+            continue
+        i += 1
+    if sub != "sync":
+        return None, None, False
+    return work_dir, proj_dir, True
+
+
+def check_uv_workspace_sync(toks, cwd, env_vars, inline_env=None, env_cwd=None, clear_env=False):
+    work_dir, proj_dir, is_bare_sync = uv_sync_targets(toks)
+    if not is_bare_sync:
+        return None
+    merged_env = {} if clear_env else dict(env_vars or {})
+    if inline_env:
+        for k, v in inline_env.items():
+            if v is None:
+                merged_env.pop(k, None)
+            else:
+                merged_env[k] = v
+    eff_cwd = cwd
+    if env_cwd:
+        expanded = expand_path_vars(env_cwd, merged_env)
+        eff_cwd = os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(expanded)))
+    eff_work = work_dir or merged_env.get("UV_WORKING_DIR")
+    if eff_work:
+        expanded = expand_path_vars(eff_work, merged_env)
+        base = os.path.normpath(os.path.join(eff_cwd, os.path.expanduser(expanded)))
+    else:
+        base = os.path.normpath(eff_cwd)
+    eff_proj = proj_dir or merged_env.get("UV_PROJECT")
+    if eff_proj:
+        expanded = expand_path_vars(eff_proj, merged_env)
+        target = os.path.normpath(os.path.join(base, os.path.expanduser(expanded)))
+        if os.path.isfile(target) or os.path.basename(target) == "pyproject.toml":
+            target = os.path.dirname(target)
+    else:
+        target = base
+    ws_dir = nearest_pyproject_dir(target)
+    if ws_dir and is_uv_virtual_workspace(ws_dir):
+        return decide("deny", UV_WORKSPACE_SYNC_MSG.format(base=ws_dir))
+    return None
+
+
+def check_uv_workspace_sync_cmd(cmd, cwd, init_env=None, depth=0):
+    if depth > 3:
+        return None
+    cur_cwd = os.path.normpath(cwd or os.getcwd())
+    cwd_stack = []
+    env_vars = dict(init_env or {})
+    body, _ = split_heredocs(cmd or "")
+    for pre_parens, raw_toks in iter_scoped_segments(body):
+        for ch in pre_parens:
+            if ch == "(":
+                cwd_stack.append((cur_cwd, dict(env_vars)))
+            elif ch == ")" and cwd_stack:
+                cur_cwd, env_vars = cwd_stack.pop()
+        track_path_vars(raw_toks, env_vars, None, cur_cwd)
+        stripped, inline_env, env_cwd, clear_env = strip_uv_prefixes(raw_toks)
+        if stripped and stripped[0] in ("export", "unset"):
+            track_path_vars(stripped, env_vars, None, cur_cwd)
+            continue
+        nested = extract_nested_shell_script(stripped)
+        if nested is not None:
+            sub_env = {} if clear_env else dict(env_vars)
+            for k, v in inline_env.items():
+                if v is None:
+                    sub_env.pop(k, None)
+                else:
+                    sub_env[k] = v
+            sub_cwd = cur_cwd
+            if env_cwd:
+                sub_cwd = os.path.normpath(os.path.join(sub_cwd, os.path.expanduser(expand_path_vars(env_cwd, sub_env))))
+            nested_err = check_uv_workspace_sync_cmd(nested, sub_cwd, sub_env, depth + 1)
+            if nested_err:
+                return nested_err
+            continue
+        if stripped and stripped[0] == "cd" and len(stripped) > 1 and stripped[1] != "-":
+            target = expand_path_vars(stripped[1], env_vars)
+            cur_cwd = os.path.normpath(os.path.join(cur_cwd, os.path.expanduser(target)))
+            continue
+        r = check_uv_workspace_sync(stripped, cur_cwd, env_vars, inline_env, env_cwd, clear_env)
+        if r:
+            return r["hookSpecificOutput"]["permissionDecisionReason"]
+    return None
+
+
 CHROME_BIN_NAMES = frozenset({
     "google chrome",
     "google-chrome",
@@ -3304,6 +3643,10 @@ def check_bash(cmd, cwd, transcript_path=None):
         printed = False
     if printed:
         return decide("deny", ENCODED_MSG)
+    if "uv" in body:
+        uv_err = check_uv_workspace_sync_cmd(body, cwd)
+        if uv_err:
+            return decide("deny", uv_err)
     for before, raw_toks, after in raw_segments(body, seps=True):
         if before not in ("", "&&"):
             same_cmd_stash.clear()
