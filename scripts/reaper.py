@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -21,13 +22,21 @@ Dry run by default: prints every path it would delete with size, rule and age. -
 writes one JSON line per deletion to the log. A worktree with commits on no remote is pushed to
 origin as refs/heads/wip/<branch> first; one with uncommitted tracked changes or untracked files that
 are not ignored is kept. Symlinks are never followed. A path a live process has as cwd or open, or
-that is named in a live process command line, is kept. Targets on /Volumes are opened only with
+that is named in a live process command line, is kept. Any other folder is deleted only after the
+uncommitted edits and unpushed commits of the git checkouts in it are saved under <state>/saved
+(edits.patch, staged.patch, commits.bundle, record.json; kept 30 days). It is kept when that fails, is
+too big, or a checkout has a stash. Checkouts with no remote, or a remote in a temp folder, are test
+fixtures and are not saved. Targets on /Volumes are opened only with
 --volumes, and never when REAPER_NO_VOLUMES is set (the launchd job sets it: it has no stable Full
 Disk Access grant, so an open there raises the Removable Volumes stall)."""
 
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 BOOTSTRAP_LINKS = ("node_modules", ".venv")
 GIT_TIMEOUT = 120
+GIT_HIJACK = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_PREFIX")
+SAVE_CAP = 200 * 1024 * 1024
+SAVE_GIT = ("git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false",
+            "-c", "core.untrackedCache=false")
 
 
 class Env:
@@ -49,6 +58,8 @@ class Env:
         self.ttl_override = ttl_override
         self.repo = repo
         self.repo_root = os.path.dirname(repo) if repo else None
+        self.temp_roots = (self.tmpdir, self.systmp, self.volumes + "/Data/agent-tmp", "/tmp", "/private/tmp",
+                           "/var/folders", "/private/var/folders")
         self.live = None
         self.session_ids = None
         self.session_cwds = None
@@ -57,11 +68,12 @@ class Env:
         return os.path.join(self.state_dir, "reaper.jsonl")
 
 
-def run_command(cmd, cwd=None, timeout=GIT_TIMEOUT):
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+def run_command(cmd, cwd=None, timeout=GIT_TIMEOUT, extra=None, data=""):
+    env = {k: v for k, v in os.environ.items() if k not in GIT_HIJACK}
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}, **(extra or {}))
     try:
         p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env,
-                           stdin=subprocess.DEVNULL, errors="replace")
+                           input=data, errors="replace")
     except subprocess.TimeoutExpired:
         return 124, "timed out after %ds" % timeout
     except OSError as e:
@@ -117,7 +129,7 @@ class Cand:
 
 
 class Decision:
-    def __init__(self, rule, path, action, reason="", nbytes=0, age_days=0.0, wip=None, files=0):
+    def __init__(self, rule, path, action, reason="", nbytes=0, age_days=0.0, wip=None, files=0, saved=()):
         self.rule = rule
         self.path = path
         self.action = action
@@ -126,6 +138,7 @@ class Decision:
         self.age_days = age_days
         self.wip = wip
         self.files = files
+        self.saved = saved
 
     def row(self):
         r = {"rule": self.rule, "path": self.path, "action": self.action, "bytes": self.bytes,
@@ -134,6 +147,8 @@ class Decision:
             r["reason"] = self.reason
         if self.wip:
             r["wip_ref"] = self.wip
+        if self.saved:
+            r["would_save" if self.action == "would-delete" else "saved"] = list(self.saved)
         return r
 
 
@@ -141,11 +156,11 @@ def measure(path):
     try:
         st = os.lstat(path)
     except OSError:
-        return 0, 0.0, 0
+        return 0, 0.0, 0, []
     if not stat.S_ISDIR(st.st_mode):
-        return st.st_blocks * 512, st.st_mtime, 1
+        return st.st_blocks * 512, st.st_mtime, 1, []
     total, newest, files, seen = st.st_blocks * 512, st.st_mtime, 1, set()
-    stack = [path]
+    stack, checkouts = [path], []
     while stack:
         cur = stack.pop()
         try:
@@ -159,6 +174,8 @@ def measure(path):
                 except OSError:
                     continue
                 files += 1
+                if e.name == ".git":
+                    checkouts.append(cur)
                 if s.st_mtime > newest:
                     newest = s.st_mtime
                 if s.st_nlink > 1:
@@ -169,7 +186,7 @@ def measure(path):
                 total += s.st_blocks * 512
                 if stat.S_ISDIR(s.st_mode):
                     stack.append(e.path)
-    return total, newest, files
+    return total, newest, files, checkouts
 
 
 def on_volume(path, env):
@@ -205,7 +222,7 @@ def expand(template, env):
         template = template.replace("{repo}", env.repo_root)
     s = (template.replace("{tmpdir}", env.tmpdir).replace("{home}", env.home)
          .replace("{uid}", str(env.uid))
-         .replace("{volumes}", env.volumes).replace("{systmp}", env.systmp))
+         .replace("{volumes}", env.volumes).replace("{systmp}", env.systmp).replace("{state}", env.state_dir))
     return os.path.normpath(s)
 
 
@@ -499,6 +516,234 @@ def prepare_worktree(c):
     return ref, None
 
 
+class SaveError(OSError):
+    pass
+
+
+class Checkout:
+    def __init__(self, top, gitdir, common, owned, remotes):
+        self.top = top
+        self.gitdir = gitdir
+        self.common = common
+        self.owned = owned
+        self.remotes = remotes
+        self.head = self.base = None
+        self.revs = []
+        self.paths = []
+        self.hidden = []
+        self.staged_differs = False
+        self.commits = self.bytes = 0
+
+
+def inside(path, roots):
+    return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
+
+
+def read_remotes(common):
+    remotes, name = {}, None
+    try:
+        with open(os.path.join(common, "config"), errors="replace") as f:
+            lines = f.read().splitlines()
+    except (FileNotFoundError, NotADirectoryError):
+        return remotes
+    for text in lines:
+        section = re.match(r"\s*\[([^\]]*)\](.*)", text)
+        if section:
+            remote = re.fullmatch(r'remote\s+"(.*)"', section.group(1).strip(), re.I)
+            name, text = remote and remote.group(1), section.group(2)
+        url = re.match(r"\s*url\s*=\s*(.*)", text, re.I)
+        if name and url:
+            remotes.setdefault(name, url.group(1).strip().strip('"'))
+    return remotes
+
+
+def local_remote(url, top):
+    if url.startswith("file://"):
+        return os.path.normpath(url[7:])
+    if re.match(r"[^/]*:", url):
+        return None
+    return os.path.normpath(os.path.join(top, os.path.expanduser(url)))
+
+
+def closed_volume(path, env):
+    return not env.allow_volumes and on_volume(path, env)
+
+
+def read_checkout(top, c):
+    dotgit = os.path.join(top, ".git")
+    linked = read_gitdir(top)
+    gitdir = linked or dotgit
+    if closed_volume(gitdir, c.env):
+        raise SaveError("git dir of %s is on a volume this run may not open" % top)
+    temp = c.env.temp_roots + (c.canon, c.path)
+    if not os.path.isdir(gitdir):
+        if linked and not inside(gitdir, temp):
+            raise SaveError("git dir of %s is gone: %s" % (top, gitdir))
+        return None
+    common = os.path.realpath(common_dir(gitdir) or gitdir)
+    owned = inside(common, (c.canon,))
+    remotes = read_remotes(common)
+    local = [local_remote(url, top) for url in remotes.values()]
+    if all(p and inside(p, temp) for p in local) and inside(common, temp):
+        return None
+    return Checkout(top, gitdir, common, owned, remotes)
+
+
+def save_git(c, co, *args, **kw):
+    rc, out = c.env.run([*SAVE_GIT, "--git-dir", co.gitdir, "--work-tree", co.top, *args], cwd=co.top,
+                        extra=dict({"GIT_NO_LAZY_FETCH": "1"}, **kw.get("extra", {})), data=kw.get("data", ""))
+    if rc != 0 and not kw.get("may_fail"):
+        raise SaveError("git %s failed in %s: %s" % (args[0], co.top, out.strip()[:120]))
+    return out if rc == 0 else ""
+
+
+def safe_remotes(c, co):
+    temp = c.env.temp_roots + (c.canon, c.path)
+    for name, url in co.remotes.items():
+        p = local_remote(url, co.top)
+        if p is None or not (inside(p, temp) or closed_volume(p, c.env)) and os.path.isdir(p):
+            yield name
+
+
+def outside_worktree(c, co):
+    for _, meta in list_dir(os.path.join(co.common, "worktrees")):
+        try:
+            with open(os.path.join(meta, "gitdir")) as f:
+                link = os.path.normpath(os.path.join(meta, f.read().strip()))
+        except FileNotFoundError:
+            continue
+        if inside(link, (c.canon, c.path)):
+            continue
+        if closed_volume(link, c.env):
+            return link
+        if os.path.lexists(link) and not inside(os.path.realpath(link), (c.canon,)):
+            return link
+    return None
+
+
+def unreadable(err):
+    raise SaveError("cannot read %s" % err.filename)
+
+
+def plan_checkout(c, co, whole_repo):
+    for _ in os.walk(co.top, onerror=unreadable):
+        pass
+    co.head = save_git(c, co, "rev-parse", "-q", "--verify", "HEAD^{commit}", may_fail=True).strip()
+    co.base = co.head or save_git(c, co, "hash-object", "-t", "tree", "--stdin").strip()
+    head = ["HEAD"] if co.head else []
+    if whole_repo:
+        if save_git(c, co, "rev-parse", "-q", "--verify", "refs/stash", may_fail=True).strip():
+            raise SaveError("%s has a git stash: review by hand" % co.top)
+        other = outside_worktree(c, co)
+        if other:
+            raise SaveError("%s is the repo of a linked worktree outside this folder: %s" % (co.top, other))
+        co.revs = head + ["--branches", "--not"] + ["--remotes=" + n for n in safe_remotes(c, co)]
+    elif head:
+        co.revs = head + ["--not", "--branches"] + (
+            ["--remotes=" + n for n in safe_remotes(c, co)] if co.owned else ["--remotes"])
+    if co.revs:
+        co.commits = int(save_git(c, co, "rev-list", "--count", *co.revs))
+    if co.commits:
+        co.bytes += int(save_git(c, co, "rev-list", "--disk-usage", "--objects", *co.revs))
+    out = save_git(c, co, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
+                   "--ignore-submodules=dirty")
+    entries = [e for e in out.split("\0") if e]
+    flagged = [e for e in save_git(c, co, "ls-files", "-v", "-z").split("\0") if e[:1] == "S" or e[:1].islower()]
+    co.hidden = [e[2:] for e in flagged if os.path.lexists(os.path.join(co.top, e[2:]))]
+    co.paths = sorted({e[3:] for e in entries} | set(co.hidden))
+    co.staged_differs = bool(co.hidden) or any(e[0] in "MAT" and e[1] in "MDT" for e in entries)
+    for p in co.paths:
+        try:
+            co.bytes += os.lstat(os.path.join(co.top, p)).st_size
+        except OSError:
+            pass
+    if co.paths:
+        attrs = save_git(c, co, "check-attr", "-z", "--stdin", "filter", data="\0".join(co.paths) + "\0").split("\0")
+        filtered = [p for p, v in zip(attrs[::3], attrs[2::3]) if v not in ("unspecified", "unset")]
+        if filtered:
+            raise SaveError("%s has edits behind a git filter such as LFS: %s" % (co.top, filtered[0]))
+
+
+def write_patch(c, co, dest, extra):
+    want = save_git(c, co, "write-tree", extra=extra).strip()
+    if want == save_git(c, co, "rev-parse", co.base + "^{tree}", extra=extra).strip():
+        return
+    save_git(c, co, "diff-index", "--cached", "-p", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+             "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short",
+             "--ignore-submodules=none", "--output=" + dest, co.base, extra=extra)
+    check = dict(extra, GIT_INDEX_FILE=extra["GIT_INDEX_FILE"] + ".check")
+    save_git(c, co, "read-tree", co.base, extra=check)
+    save_git(c, co, "apply", "--cached", "--whitespace=nowarn", dest, extra=check)
+    if save_git(c, co, "write-tree", extra=check).strip() != want:
+        raise SaveError("the patch of %s does not give the edits back" % co.top)
+
+
+def write_checkout(c, co, dest):
+    work = os.path.join(dest, "work")
+    os.makedirs(os.path.join(work, "objects"))
+    objects = os.path.join(co.common, "objects")
+    extra = {"GIT_INDEX_FILE": os.path.join(work, "index"), "GIT_OBJECT_DIRECTORY": os.path.join(work, "objects"),
+             "GIT_ALTERNATE_OBJECT_DIRECTORIES": '"%s"' % objects.replace("\\", "\\\\").replace('"', '\\"')}
+    if co.paths:
+        index = os.path.join(co.gitdir, "index")
+        if os.path.exists(index):
+            shutil.copy2(index, extra["GIT_INDEX_FILE"])
+        if co.staged_differs:
+            write_patch(c, co, os.path.join(dest, "staged.patch"), extra)
+        for flag in ("--no-skip-worktree", "--no-assume-unchanged"):
+            if co.hidden:
+                save_git(c, co, "update-index", flag, "-z", "--stdin", extra=extra, data="\0".join(co.hidden) + "\0")
+        save_git(c, co, "add", "-A", "--sparse", "--", ".", extra=extra)
+        write_patch(c, co, os.path.join(dest, "edits.patch"), extra)
+    if co.commits:
+        bundle = os.path.join(dest, "commits.bundle")
+        save_git(c, co, "bundle", "create", "-q", bundle, *co.revs)
+        save_git(c, co, "bundle", "unbundle", bundle, extra=extra)
+    shutil.rmtree(work)
+    shallow = []
+    if os.path.exists(os.path.join(co.common, "shallow")):
+        with open(os.path.join(co.common, "shallow")) as f:
+            shallow = f.read().split()
+    url = co.remotes.get("origin") or next(iter(co.remotes.values()), "")
+    with open(os.path.join(dest, "record.json"), "w") as f:
+        json.dump({"path": co.top, "origin": re.sub(r"://[^/@]*@", "://", url), "base": co.head,
+                   "paths": co.paths, "commits": co.commits, "shallow": shallow}, f, indent=1, sort_keys=True)
+
+
+def save_git_work(c, tops):
+    todo, repos = [], set()
+    for top in sorted(tops):
+        co = read_checkout(top, c)
+        if co:
+            plan_checkout(c, co, co.owned and co.common not in repos)
+            repos.add(co.common)
+            if co.paths or co.commits:
+                todo.append(co)
+    if not todo:
+        return ()
+    total = sum(co.bytes for co in todo)
+    if total > SAVE_CAP:
+        raise SaveError("%s to save is above the %s cap" % (human(total), human(SAVE_CAP)))
+    if not c.env.apply:
+        return tuple("%s (%d paths, %d commits)" % (co.top, len(co.paths), co.commits) for co in todo)
+    root = os.path.join(c.env.state_dir, "saved")
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    part = tempfile.mkdtemp(prefix=".partial-", dir=root)
+    try:
+        for i, co in enumerate(todo):
+            write_checkout(c, co, os.path.join(part, str(i)))
+        size = measure(part)[0]
+        if size > SAVE_CAP:
+            raise SaveError("%s saved is above the %s cap" % (human(size), human(SAVE_CAP)))
+        final = os.path.join(root, "%s-%s-%s" % (time.strftime("%Y%m%d-%H%M%S", time.localtime(c.env.now)),
+                                                 c.name[:80], part.rsplit("-", 1)[1]))
+        os.rename(part, final)
+    except BaseException:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
+    return tuple(os.path.join(final, str(i)) for i in range(len(todo)))
+
+
 def remove_tree(path):
     def onerror(func, p, exc):
         try:
@@ -551,7 +796,7 @@ def evaluate(rule, path, env):
     if kind not in rule.kinds:
         return None
     c = Cand(rule, path, st, env)
-    ttl = env.ttl_override if env.ttl_override is not None else rule.ttl_days
+    ttl = rule.ttl_days if env.ttl_override is None or rule.group == "saved" else env.ttl_override
     cutoff = env.now - ttl * 86400
     newest = worktree_activity(c) if rule.age == "worktree" else st.st_mtime
     if newest > cutoff:
@@ -565,13 +810,23 @@ def evaluate(rule, path, env):
         wip, why = prepare_worktree(c)
         if why:
             return Decision(rule.id, path, "keep", why, age_days=(env.now - newest) / 86400)
-    nbytes, deep_newest, files = c.measure()
+    nbytes, deep_newest, files, checkouts = c.measure()
     if rule.age == "deep":
         newest = max(newest, deep_newest)
         if newest > cutoff:
             return Decision(rule.id, path, "keep", "young", age_days=(env.now - newest) / 86400)
+    saved = ()
+    if rule.remover == "tree" and checkouts:
+        try:
+            saved = save_git_work(c, checkouts)
+        except (OSError, ValueError) as e:
+            d = Decision(rule.id, path, "keep", "git work not saved: %s" % str(e)[:300],
+                         age_days=(env.now - newest) / 86400)
+            if env.apply:
+                append_log(env, d.row())
+            return d
     d = Decision(rule.id, path, "would-delete", nbytes=nbytes, age_days=(env.now - newest) / 86400,
-                 wip=wip, files=files)
+                 wip=wip, files=files, saved=saved)
     if not env.apply:
         return d
     try:
@@ -630,6 +885,7 @@ def human(n):
 def line(d):
     if d.action in ("would-delete", "deleted", "error"):
         extra = " wip=%s" % d.wip if d.wip else ""
+        extra += " %s=%s" % ("would-save" if d.action == "would-delete" else "saved", "; ".join(d.saved)) if d.saved else ""
         extra += " ERROR %s" % d.reason if d.action == "error" else ""
         return "%-12s %8s  %-16s age=%5.1fd  %s%s" % (d.action, human(d.bytes), d.rule, d.age_days, d.path, extra)
     return "%-12s %8s  %-16s age=%5.1fd  %s  (%s)" % (d.action, "-", d.rule, d.age_days, d.path, d.reason)
@@ -699,9 +955,9 @@ def main(argv=None):
     ap.add_argument("--apply", action="store_true", help="delete (default: dry run)")
     ap.add_argument("--volumes", action="store_true", help="also open targets under /Volumes")
     ap.add_argument("--only", action="append", default=[], metavar="RULE_OR_GROUP",
-                    help="rule id or group (tmp, chrome, scratch, worktrees); repeatable")
+                    help="rule id or group (tmp, chrome, scratch, worktrees, saved); repeatable")
     ap.add_argument("--repo", metavar="PATH", help="worktree rows: only worktrees of this repo")
-    ap.add_argument("--ttl-days", type=float, help="override every selected rule's ttl")
+    ap.add_argument("--ttl-days", type=float, help="override every selected rule's ttl (not the saved group)")
     ap.add_argument("--list-rules", action="store_true", help="print the policy table and exit")
     ap.add_argument("--json", action="store_true", help="print one JSON object per decision")
     ap.add_argument("--quiet", action="store_true", help="print only the summary")

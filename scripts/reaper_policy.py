@@ -60,6 +60,8 @@ GENERIC_RULES = (
          WORKTREE_SAFE, depth=2, age="worktree", remover="worktree"),
     Rule("volume-scratch", "scratch", "claude-scratch on the data volume",
          ("{volumes}/Data/claude-scratch",), ("*",), 7, SESSION_SAFE),
+    Rule("reaper-saved", "saved", "git edits and commits saved by reaper.py before a deletion",
+         ("{state}/saved",), ("*",), 30),
 )
 
 
