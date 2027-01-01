@@ -118,6 +118,11 @@ Rules (each one names the CLAUDE.md section it enforces):
                     uv virtual workspace root (`[tool.uv.workspace]` with `package = false` or empty
                     root dependencies): plain `uv sync` uninstalls every workspace member from `.venv`
                                                                               ("Safety")
+  internal-tmp      when TMPDIR or CLAUDE_CODE_TMPDIR is redirected off the internal disk (e.g.
+                    /Volumes/Data/agent-tmp), Bash that overrides TMPDIR/CLAUDE_CODE_TMPDIR back to
+                    /tmp or /private/tmp, or creates/clones/copies directories into /tmp or /private/tmp
+                    (mktemp, mkdir, git clone, git worktree add, rsync, cp -r/-R/-a): use "$TMPDIR"
+                                                                              ("Safety")
 """
 import ast, base64, glob, json, os, posixpath, re, shlex, subprocess, sys, time, urllib.parse
 
@@ -3600,6 +3605,257 @@ def check_chrome_headless_screenshot(toks, env_vars, body=""):
     return None
 
 
+INTERNAL_TMP_MSG = (
+    "internal-tmp: TMPDIR is redirected to {root} to protect the internal disk. "
+    "Do not write scratch dirs or clones to /tmp or /private/tmp or reset TMPDIR there; "
+    "use \"$TMPDIR\" (or `mktemp -d` without a /tmp template) instead."
+)
+INTERNAL_TMP_ROOTS = ("/tmp", "/private/tmp")
+MKTEMP_VALUE_FLAGS = frozenset({"-p", "-t", "--tmpdir", "--suffix"})
+GIT_CLONE_VALUE_FLAGS = frozenset({
+    "-b", "--branch", "-o", "--origin", "--depth", "-c", "--config", "-j", "--jobs",
+    "--reference", "--reference-if-able", "--separate-git-dir", "--template",
+    "--upload-pack", "-u", "--filter", "--shallow-since", "--shallow-exclude", "--server-option",
+})
+GIT_WORKTREE_ADD_VALUE_FLAGS = frozenset({"-b", "-B", "--reason"})
+RSYNC_VALUE_FLAGS = frozenset({
+    "-e", "--rsh", "--exclude", "--include", "--exclude-from", "--include-from",
+    "--files-from", "--filter", "-f", "--chmod", "--chown", "--compare-dest",
+    "--copy-dest", "--link-dest", "--temp-dir", "-T", "--log-file", "--out-format",
+    "--bwlimit", "--max-size", "--min-size", "--port", "--timeout", "--contimeout",
+    "--address", "--password-file", "--suffix", "--backup-dir",
+})
+CP_VALUE_FLAGS = frozenset({"-t", "--target-directory", "-S", "--suffix"})
+
+
+def is_internal_tmp_literal(path):
+    norm = os.path.normpath(path)
+    return norm in INTERNAL_TMP_ROOTS or any(norm.startswith(r + "/") for r in INTERNAL_TMP_ROOTS)
+
+
+def external_tmp_root(env=None):
+    env = os.environ if env is None else env
+    if env.get("AGENT_TMP_INTERNAL"):
+        return None
+    custom_root = (env.get("AGENT_TMP_ROOT") or "").strip()
+    custom_norm = os.path.normpath(custom_root) if custom_root and os.path.isabs(custom_root) else ""
+    for key in ("TMPDIR", "CLAUDE_CODE_TMPDIR"):
+        raw = (env.get(key) or "").strip()
+        if not raw or not os.path.isabs(raw):
+            continue
+        norm = os.path.normpath(raw)
+        if is_internal_tmp_literal(norm):
+            continue
+        if norm.startswith("/Volumes/"):
+            return norm
+        if custom_norm and not is_internal_tmp_literal(custom_norm) and (
+                norm == custom_norm or norm.startswith(custom_norm + "/")):
+            return norm
+    return None
+
+
+def is_internal_tmp_path(raw, cwd, env_vars, allow_remote=False):
+    if not raw:
+        return False
+    expanded = expand_path_vars(raw, env_vars)
+    if allow_remote and not expanded.startswith("/") and ":" in expanded.split("/", 1)[0]:
+        return False
+    if "$" in expanded or "`" in expanded:
+        if expanded.startswith("/tmp/") or expanded.startswith("/private/tmp/"):
+            return True
+        if not expanded.startswith(("/", "~", "$", "`")) and is_internal_tmp_literal(cwd):
+            return True
+        return False
+    resolved = os.path.normpath(os.path.join(cwd, os.path.expanduser(expanded)))
+    return is_internal_tmp_literal(resolved)
+
+
+def positional_args(args, value_flags):
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            out.extend(args[i + 1:])
+            break
+        if a in value_flags:
+            i += 2
+            continue
+        if a.startswith("--") and "=" in a:
+            i += 1
+            continue
+        if a != "-" and a.startswith("-"):
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+ENV_VALUE_FLAGS = frozenset({"-C", "-u", "-S", "--chdir", "--unset", "--split-string"})
+
+
+def check_internal_tmp_env(raw_toks, cwd, env_vars, env=None, depth=0):
+    ext = external_tmp_root(env)
+    if not ext or not raw_toks:
+        return None
+    is_export = raw_toks[0] == "export"
+    is_env = os.path.basename(raw_toks[0]) == "env"
+    items = raw_toks[1:] if (is_export or is_env) else raw_toks
+    i = 0
+    while i < len(items):
+        tok = items[i]
+        if is_env:
+            if tok == "--":
+                break
+            if tok in ENV_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+        m = re.fullmatch(r"(TMPDIR|CLAUDE_CODE_TMPDIR)=(.*)", tok, re.S)
+        if m:
+            if is_internal_tmp_path(m.group(2), cwd, env_vars):
+                return decide("deny", INTERNAL_TMP_MSG.format(root=ext))
+            i += 1
+            continue
+        if not is_export and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok, re.S):
+            break
+        i += 1
+    if depth >= 3:
+        return None
+    toks = list(raw_toks)
+    while toks and (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", toks[0]) or os.path.basename(toks[0]) in WRAPPERS):
+        toks = toks[1:]
+        while toks and toks[0].startswith("-") and len(toks) > 1:
+            toks = toks[2:] if toks[0] in ("-u", "-n", "-g", "-I", "-L", "-P", "-C", "-S") else toks[1:]
+    sub_script = None
+    if toks and toks[0] == "eval":
+        sub_script = " ".join(toks[1:])
+    elif toks and os.path.basename(toks[0]) in SHELLS:
+        for idx, t in enumerate(toks[1:], 1):
+            if re.fullmatch(r"-[a-z]*c[a-z]*", t) and idx + 1 < len(toks):
+                sub_script = toks[idx + 1]
+                break
+    if sub_script:
+        sub_env = dict(env_vars)
+        sub_cwd = cwd
+        for sub_raw in raw_segments(sub_script):
+            track_path_vars(sub_raw, sub_env, None, sub_cwd)
+            r = check_internal_tmp_env(sub_raw, sub_cwd, sub_env, env, depth + 1)
+            if r:
+                return r
+            if sub_raw and sub_raw[0] == "cd" and len(sub_raw) > 1 and sub_raw[1] != "-":
+                target = expand_path_vars(sub_raw[1], sub_env)
+                sub_cwd = os.path.normpath(os.path.join(sub_cwd, os.path.expanduser(target)))
+    return None
+
+
+def check_internal_tmp_cmd(toks, cwd, env_vars, env=None):
+    ext = external_tmp_root(env)
+    if not ext or not toks:
+        return None
+    base = os.path.basename(expand_path_vars(toks[0], env_vars).rstrip("/"))
+    args = toks[1:]
+    if base == "mktemp":
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                for p in args[i + 1:]:
+                    if is_internal_tmp_path(p, cwd, env_vars):
+                        return decide("deny", INTERNAL_TMP_MSG.format(root=ext))
+                break
+            if a in ("-p", "--tmpdir") and i + 1 < len(args):
+                if is_internal_tmp_path(args[i + 1], cwd, env_vars):
+                    return decide("deny", INTERNAL_TMP_MSG.format(root=ext))
+                i += 2
+                continue
+            if a.startswith("-p") and len(a) > 2:
+                if is_internal_tmp_path(a[2:], cwd, env_vars):
+                    return decide("deny", INTERNAL_TMP_MSG.format(root=ext))
+                i += 1
+                continue
+            if a.startswith("--tmpdir="):
+                if is_internal_tmp_path(a.split("=", 1)[1], cwd, env_vars):
+                    return decide("deny", INTERNAL_TMP_MSG.format(root=ext))
+                i += 1
+                continue
+            if a in MKTEMP_VALUE_FLAGS:
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            if is_internal_tmp_path(a, cwd, env_vars):
+                return decide("deny", INTERNAL_TMP_MSG.format(root=ext))
+            i += 1
+        return None
+    if base == "mkdir":
+        for p in positional_args(args, frozenset({"-m", "--mode"})):
+            if is_internal_tmp_path(p, cwd, env_vars):
+                return decide("deny", INTERNAL_TMP_MSG.format(root=ext))
+        return None
+    if base == "rsync":
+        pos = positional_args(args, RSYNC_VALUE_FLAGS)
+        if len(pos) >= 2 and is_internal_tmp_path(pos[-1], cwd, env_vars, allow_remote=True):
+            return decide("deny", INTERNAL_TMP_MSG.format(root=ext))
+        return None
+    if base == "cp":
+        recursive = False
+        target_dir = None
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                break
+            if a in ("--recursive", "--archive"):
+                recursive = True
+            elif a in ("-t", "--target-directory") and i + 1 < len(args):
+                target_dir = args[i + 1]
+                i += 2
+                continue
+            elif a.startswith("--target-directory="):
+                target_dir = a.split("=", 1)[1]
+            elif a.startswith("-") and not a.startswith("--"):
+                if any(c in "rRa" for c in a[1:]):
+                    recursive = True
+                if a.endswith("t") and i + 1 < len(args):
+                    target_dir = args[i + 1]
+                    i += 2
+                    continue
+                if a in CP_VALUE_FLAGS:
+                    i += 2
+                    continue
+            i += 1
+        if recursive:
+            dest = target_dir
+            if dest is None:
+                pos = positional_args(args, CP_VALUE_FLAGS)
+                dest = pos[-1] if len(pos) >= 2 else None
+            if dest and is_internal_tmp_path(dest, cwd, env_vars):
+                return decide("deny", INTERNAL_TMP_MSG.format(root=ext))
+        return None
+    if base == "git":
+        sub, rest, cdir = strip_git(toks)
+        git_cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(expand_path_vars(cdir, env_vars)))) if cdir else cwd
+        if sub == "clone":
+            pos = positional_args(rest, GIT_CLONE_VALUE_FLAGS)
+            if len(pos) >= 2:
+                dest = pos[1]
+            elif len(pos) == 1:
+                dest = os.path.basename(pos[0].rstrip("/")).removesuffix(".git") or "repo"
+            else:
+                dest = None
+            if dest and is_internal_tmp_path(dest, git_cwd, env_vars):
+                return decide("deny", INTERNAL_TMP_MSG.format(root=ext))
+        elif sub == "worktree" and rest and rest[0] == "add":
+            pos = positional_args(rest[1:], GIT_WORKTREE_ADD_VALUE_FLAGS)
+            if pos and is_internal_tmp_path(pos[0], git_cwd, env_vars):
+                return decide("deny", INTERNAL_TMP_MSG.format(root=ext))
+    return None
+
+
 def check_bash(cmd, cwd, transcript_path=None):
     cwd = cwd or os.getcwd()
     states = {}
@@ -3671,11 +3927,17 @@ def check_bash(cmd, cwd, transcript_path=None):
             default_ref_vars.pop(pending_sub, None)
             env_vars.pop(pending_sub, None)
         track_path_vars(raw_toks, env_vars, default_ref_vars, cwd)
+        r = check_internal_tmp_env(raw_toks, cwd, env_vars)
+        if r:
+            return r
         for toks in unwrap(raw_toks, 0):
             if toks[0] == "cd" and len(toks) > 1 and toks[1] != "-":
                 target = expand_path_vars(toks[1], env_vars)
                 cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(target)))
                 continue
+            r = check_internal_tmp_cmd(toks, cwd, env_vars)
+            if r:
+                return r
             record_unlinked_paths(toks, cwd, env_vars, unlinked_paths)
             r = check_symlink_node_modules(toks, cwd, env_vars, unlinked_paths)
             if r:
